@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Clip Auto-Translate
+Comment=Local web clip subtitle extractor, remover, contextual PT-BR translator & ASS studio
+Exec=clip-auto-translate %U
+Icon=clip-auto-translate
+Terminal=false
+Categories=AudioVideo;Video;Graphics;
+StartupWMClass=clip-auto-translate

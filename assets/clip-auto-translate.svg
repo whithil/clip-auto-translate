@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#121622"/>
+      <stop offset="100%" stop-color="#0A0C12"/>
+    </linearGradient>
+    <linearGradient id="acc" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4FA3FF"/>
+      <stop offset="100%" stop-color="#2F81F7"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F5D565"/>
+      <stop offset="100%" stop-color="#F2B84B"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="44" fill="url(#bg)" stroke="#2B3345" stroke-width="6"/>
+  <rect x="42" y="54" width="172" height="106" rx="16" fill="#181D2A" stroke="#364159" stroke-width="4"/>
+  <polygon points="112,84 112,130 152,107" fill="url(#acc)"/>
+  <rect x="52" y="176" width="152" height="26" rx="13" fill="url(#gold)"/>
+  <rect x="74" y="185" width="108" height="8" rx="4" fill="#12141A"/>
+</svg>

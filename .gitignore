@@ -1,0 +1,27 @@
+/target
+**/*.rs.bk
+*.AppImage
+*.AppImage.sha256
+/AppDir
+/squashfs-root
+/dist
+.DS_Store
+*.part
+
+# Safeguards anti-doxxing / segredos / mídias e caches locais
+cookies.txt
+.env
+.env.*
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.wav
+*.srt
+*.ass
+*.vtt
+*.gguf
+*.onnx
+ocr_cache.yml
+metadata.json
