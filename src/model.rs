@@ -13,6 +13,7 @@ pub enum AppScene {
     Ingest,
     DetectClean,
     TranslateAi,
+    DubbingAi,
     StudioExport,
 }
 
@@ -21,6 +22,7 @@ impl AppScene {
         Self::Ingest,
         Self::DetectClean,
         Self::TranslateAi,
+        Self::DubbingAi,
         Self::StudioExport,
     ];
 
@@ -29,7 +31,8 @@ impl AppScene {
             Self::Ingest => 1,
             Self::DetectClean => 2,
             Self::TranslateAi => 3,
-            Self::StudioExport => 4,
+            Self::DubbingAi => 4,
+            Self::StudioExport => 5,
         }
     }
 
@@ -38,6 +41,7 @@ impl AppScene {
             Self::Ingest => "Ingestão",
             Self::DetectClean => "Detecção & Limpeza",
             Self::TranslateAi => "Localização IA",
+            Self::DubbingAi => "Dublagem IA",
             Self::StudioExport => "Estúdio & Export",
         }
     }
@@ -276,6 +280,7 @@ pub enum VramState {
     Idle,
     VsrOnnx,
     LlmVulkan,
+    TtsVulkan,
     FfmpegExport,
 }
 
@@ -285,6 +290,7 @@ impl VramState {
             Self::Idle => "VRAM: Livre",
             Self::VsrOnnx => "VRAM: VSR/ONNX",
             Self::LlmVulkan => "VRAM: LLM Vulkan",
+            Self::TtsVulkan => "VRAM: TTS Vulkan",
             Self::FfmpegExport => "Encode: FFmpeg",
         }
     }
@@ -395,6 +401,40 @@ pub struct RevealStep {
     pub bbox_px: Option<[u32; 4]>,
 }
 
+/// Structured emotion & delivery direction extracted from the original audio by Kitten-ASR.
+/// Used strictly to direct expressive PT-BR TTS dubbing — NEVER injected into subtitle files.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct DubEmotionProfile {
+    /// Dominant emotion tag (e.g. `"angry"`, `"excited"`, `"sad"`, `"happy"`, `"fearful"`, `"surprised"`, `"disgusted"`, `"neutral"`).
+    #[serde(default)]
+    pub primary_emotion: String,
+    /// Delivery style tags (e.g. `"whispering"`, `"shouting"`, `"sarcastic"`).
+    #[serde(default)]
+    pub deliveries: Vec<String>,
+    /// Non-verbal vocalizations (e.g. `"laugh"`, `"sigh"`, `"gasp"`, `"crying"`, `"chuckle"`).
+    #[serde(default)]
+    pub non_verbals: Vec<String>,
+    /// Emphasized source words extracted from `((...))` markers.
+    #[serde(default)]
+    pub emphasized_words: Vec<String>,
+    /// Number of pause markers detected inside this block.
+    #[serde(default)]
+    pub pause_count: usize,
+    /// Raw enriched Kitten-ASR transcript for user inspection / debugging.
+    #[serde(default)]
+    pub raw_enriched: String,
+}
+
+impl DubEmotionProfile {
+    #[allow(dead_code)]
+    pub fn is_expressive(&self) -> bool {
+        (!self.primary_emotion.is_empty() && self.primary_emotion != "neutral")
+            || !self.deliveries.is_empty()
+            || !self.non_verbals.is_empty()
+            || !self.emphasized_words.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleEvent {
     pub id: usize,
@@ -462,6 +502,12 @@ pub struct SubtitleEvent {
     /// Consolidates the whole sentence into 1 clean event while preserving creator pacing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reveal_steps: Vec<RevealStep>,
+    /// Optional spoken PT-BR script override for AI dubbing (defaults to `translated_text` when empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dub_script: String,
+    /// Optional Kitten-ASR emotion/delivery profile strictly for AI dubbing direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dub_emotion: Option<DubEmotionProfile>,
 }
 
 fn default_confidence() -> f32 {
@@ -482,6 +528,15 @@ impl SubtitleEvent {
             &self.translated_text
         } else {
             &self.raw_text
+        }
+    }
+
+    /// Text spoken by the PT-BR AI dubbing engine (falls back to `display_text()` when `dub_script` is empty).
+    pub fn effective_dub_text(&self) -> &str {
+        if !self.dub_script.trim().is_empty() {
+            self.dub_script.trim()
+        } else {
+            self.display_text().trim()
         }
     }
 
@@ -1022,12 +1077,34 @@ impl VideoEncoderChoice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ExportAudioTrack {
+    #[default]
+    Original,
+    DubbedPtBr,
+    Mute,
+}
+
+impl ExportAudioTrack {
+    pub const ALL: &'static [Self] = &[Self::DubbedPtBr, Self::Original, Self::Mute];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DubbedPtBr => "Dublado PT-BR",
+            Self::Original => "Original",
+            Self::Mute => "Sem áudio",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportConfig {
     pub format: ExportFormat,
     pub crf: u32,
     pub encoder: VideoEncoderChoice,
     pub include_audio: bool,
+    #[serde(default)]
+    pub audio_track: ExportAudioTrack,
 }
 
 impl Default for ExportConfig {
@@ -1037,6 +1114,7 @@ impl Default for ExportConfig {
             crf: 19,
             encoder: VideoEncoderChoice::CpuX264,
             include_audio: true,
+            audio_track: ExportAudioTrack::Original,
         }
     }
 }
@@ -1084,8 +1162,20 @@ pub fn lrc_kara_data_dir() -> PathBuf {
         .join("lrc-kara")
 }
 
+/// Sibling Kitten-ASR accessibility data directory (`~/.local/share/kitten-discord-accessibility`)
+/// for zero-copy reuse of the ONNX Enhanced emotion model when already installed.
+pub fn kitten_discord_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("kitten-discord-accessibility")
+}
+
 pub fn gguf_models_dir() -> PathBuf {
     data_dir().join("models").join("gguf")
+}
+
+pub fn tts_models_dir() -> PathBuf {
+    data_dir().join("models").join("tts")
 }
 
 pub fn onnx_models_dir() -> PathBuf {

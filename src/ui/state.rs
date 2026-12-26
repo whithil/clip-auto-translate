@@ -1,6 +1,11 @@
 use crate::ass::save_ass_file;
 use crate::audio::{extract_audio_wav, AudioPlayer};
 use crate::control::{apply_control_command, poll_control_command, write_state_snapshot};
+use crate::dubbing::mixer::SpeakerReference;
+use crate::dubbing::tts_engine::TtsModelSelection;
+use crate::dubbing::{
+    regenerate_single_dub_block, run_dubbing_pipeline, DubbingConfig, DubbingOutcome,
+};
 use crate::exporter::export_project;
 use crate::ingest::{download_url, extract_keyframes, probe_video, HostToolsStatus};
 use crate::inpaint::{clean_hardsubs, is_lama_installed, is_migan_installed};
@@ -12,9 +17,9 @@ use crate::llm::{
 };
 use crate::model::{
     create_session_dir, load_app_config, presets_dir, save_app_config, AppConfig, AppScene,
-    BrowserCookieChoice, CleanMethod, ContextBrief, ExportConfig, ImpersonateMode, OcrScriptPack,
-    ReframeConfig, RoiBox, RoiKind, StyleConfig, SubtitleEvent, VideoInfo, VideoMetadata,
-    VramState, WorkflowMode,
+    BrowserCookieChoice, CleanMethod, ContextBrief, ExportAudioTrack, ExportConfig,
+    ImpersonateMode, OcrScriptPack, ReframeConfig, RoiBox, RoiKind, StyleConfig, SubtitleEvent,
+    VideoInfo, VideoMetadata, VramState, WorkflowMode,
 };
 use crate::ocr::{are_ocr_models_installed, run_video_ocr};
 use crate::renderer::{
@@ -28,6 +33,7 @@ use cosmic_text::{FontSystem, SwashCache};
 use gpui::{Bounds, Context, FocusHandle, Pixels, RenderImage};
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -55,6 +61,8 @@ pub enum ActiveJobKind {
     Ocr,
     Clean,
     Translate,
+    Dubbing,
+    DubBlockRegen,
     Export,
     ModelDownload,
 }
@@ -82,6 +90,7 @@ pub enum EditField {
     ContextBrief,
     SubRawText,
     SubTransText,
+    SubDubScript,
     SubStartMs,
     SubEndMs,
     SubAssOverride,
@@ -114,6 +123,15 @@ pub enum WorkerEvent {
         brief: ContextBrief,
         translations: Vec<(usize, String)>,
         elapsed_sec: f64,
+    },
+    DubbingDone {
+        events: Vec<SubtitleEvent>,
+        outcome: DubbingOutcome,
+    },
+    DubBlockRegenDone {
+        event_id: usize,
+        block_wav: PathBuf,
+        dubbed_mix_wav: PathBuf,
     },
     ExportDone {
         out_path: PathBuf,
@@ -193,6 +211,15 @@ pub struct StudioApp {
     pub target_lang: TargetLang,
     pub context_brief: ContextBrief,
     pub discovered_local_models: Vec<PathBuf>,
+
+    // PT-BR Expressive AI Dubbing state (Scene 4)
+    pub dub_cfg: DubbingConfig,
+    pub original_wav: Option<PathBuf>,
+    pub dubbed_mix_wav: Option<PathBuf>,
+    pub dub_block_wavs: HashMap<usize, PathBuf>,
+    pub dub_bg_bed_wav: Option<PathBuf>,
+    pub dub_speaker_ref: Option<SpeakerReference>,
+    pub preview_dubbed_audio: bool,
 
     // Style, ASS & Reframe & Export
     pub style: StyleConfig,
@@ -320,6 +347,13 @@ impl StudioApp {
             target_lang: TargetLang::PtBr,
             context_brief: ContextBrief::default(),
             discovered_local_models: discover_local_models(),
+            dub_cfg: DubbingConfig::default(),
+            original_wav: None,
+            dubbed_mix_wav: None,
+            dub_block_wavs: HashMap::new(),
+            dub_bg_bed_wav: None,
+            dub_speaker_ref: None,
+            preview_dubbed_audio: false,
             style: StyleConfig::default(),
             reframe: ReframeConfig::default(),
             export_cfg: ExportConfig::default(),
@@ -452,7 +486,10 @@ impl StudioApp {
             return;
         }
         if self.current_scene == AppScene::DetectClean
-            && matches!(target, AppScene::TranslateAi | AppScene::StudioExport)
+            && matches!(
+                target,
+                AppScene::TranslateAi | AppScene::DubbingAi | AppScene::StudioExport
+            )
         {
             let active_bboxes = self
                 .ocr_events
@@ -474,7 +511,9 @@ impl StudioApp {
                 return;
             }
         }
-        if self.current_scene == AppScene::TranslateAi && target == AppScene::StudioExport {
+        if self.current_scene == AppScene::TranslateAi
+            && matches!(target, AppScene::DubbingAi | AppScene::StudioExport)
+        {
             let enabled_count = self.ocr_events.iter().filter(|e| e.enabled).count();
             let has_translations = self
                 .ocr_events
@@ -488,6 +527,7 @@ impl StudioApp {
                 return;
             }
         }
+        // Note: DubbingAi -> StudioExport is ALWAYS 1-click optional with ZERO guardrail modal!
         self.go_to_scene(target);
     }
 
@@ -524,6 +564,8 @@ impl StudioApp {
                 CleanMethod::AssBackdrop => "Aplicando tarja",
             },
             Some(ActiveJobKind::Translate) => "Traduzindo IA",
+            Some(ActiveJobKind::Dubbing) => "Dublando PT-BR",
+            Some(ActiveJobKind::DubBlockRegen) => "Regerando fala",
             Some(ActiveJobKind::Export) => "Exportando MP4",
             Some(ActiveJobKind::ModelDownload) => "Baixando modelo",
             None => "Processando",
@@ -620,12 +662,19 @@ impl StudioApp {
                 self.current_time_ms = 0;
 
                 // Extract audio WAV in background for synced rodio playback
+                self.dubbed_mix_wav = None;
+                self.dub_block_wavs.clear();
+                self.dub_bg_bed_wav = None;
+                self.dub_speaker_ref = None;
+                self.preview_dubbed_audio = false;
                 if info.has_audio {
                     let wav = self.session_dir.join("audio.wav");
                     if extract_audio_wav(&path, &wav).is_ok() {
+                        self.original_wav = Some(wav.clone());
                         self.audio_player.load(wav);
                     }
                 } else {
+                    self.original_wav = None;
                     self.audio_player.clear();
                 }
 
@@ -736,7 +785,7 @@ impl StudioApp {
         };
         let show_subs = matches!(
             self.current_scene,
-            AppScene::TranslateAi | AppScene::StudioExport
+            AppScene::TranslateAi | AppScene::DubbingAi | AppScene::StudioExport
         );
         let opts = PreviewOverlayOptions {
             src_w: self.video_info.width,
@@ -864,9 +913,16 @@ impl StudioApp {
                     // Never auto-inject soft subs onto the canvas; offer them explicitly in Scene 2.
                     self.detected_soft_sub = soft_sub;
                     self.current_time_ms = 0;
+                    self.dubbed_mix_wav = None;
+                    self.dub_block_wavs.clear();
+                    self.dub_bg_bed_wav = None;
+                    self.dub_speaker_ref = None;
+                    self.preview_dubbed_audio = false;
                     if let Some(wav) = wav_path {
+                        self.original_wav = Some(wav.clone());
                         self.audio_player.load(wav);
                     } else {
+                        self.original_wav = None;
                         self.audio_player.clear();
                     }
                     self.current_scene = AppScene::DetectClean;
@@ -951,6 +1007,41 @@ impl StudioApp {
                     } else if let Some(next_scene) = self.translate_then_advance_to.take() {
                         self.go_to_scene(next_scene);
                     }
+                }
+                WorkerEvent::DubbingDone { events, outcome } => {
+                    self.vram_state = VramState::Idle;
+                    self.active_job = None;
+                    self.busy_label = None;
+                    self.worker_cancel = None;
+                    self.download_progress = None;
+                    self.ocr_events = events;
+                    self.dubbed_mix_wav = Some(outcome.dubbed_mix_wav.clone());
+                    self.dub_block_wavs = outcome.block_wavs;
+                    self.dub_bg_bed_wav = outcome.bg_bed_wav;
+                    self.dub_speaker_ref = outcome.speaker_ref;
+                    self.export_cfg.audio_track = ExportAudioTrack::DubbedPtBr;
+                    self.set_preview_dubbed_audio(true);
+                    self.status_msg = format!(
+                        "Dublagem PT-BR pronta ({} falas, {} emoções · VRAM liberada).",
+                        outcome.blocks_synthesized, outcome.emotions_detected
+                    );
+                }
+                WorkerEvent::DubBlockRegenDone {
+                    event_id,
+                    block_wav,
+                    dubbed_mix_wav,
+                } => {
+                    self.vram_state = VramState::Idle;
+                    self.active_job = None;
+                    self.busy_label = None;
+                    self.worker_cancel = None;
+                    self.download_progress = None;
+                    self.dub_block_wavs.insert(event_id, block_wav);
+                    self.dubbed_mix_wav = Some(dubbed_mix_wav);
+                    if self.preview_dubbed_audio {
+                        self.set_preview_dubbed_audio(true);
+                    }
+                    self.status_msg = format!("Fala #{} regerada e mixada.", event_id);
                 }
                 WorkerEvent::ExportDone { out_path } => {
                     self.vram_state = VramState::Idle;
@@ -1327,6 +1418,164 @@ impl StudioApp {
         });
     }
 
+    /// Switch live canvas playback audio between Original and Dubbed PT-BR preserving seek position.
+    pub fn set_preview_dubbed_audio(&mut self, use_dub: bool) {
+        let target_path = if use_dub {
+            self.dubbed_mix_wav.clone()
+        } else {
+            self.original_wav.clone()
+        };
+        let was_playing = self.audio_player.is_playing();
+        let pos_sec = self.current_time_ms as f64 / 1000.0;
+        self.preview_dubbed_audio = use_dub && target_path.is_some();
+        if let Some(p) = target_path {
+            self.audio_player.load(p);
+            if was_playing {
+                self.audio_player.play_from(pos_sec);
+            }
+        }
+    }
+
+    pub fn audition_dub_block(&mut self, event_id: usize) {
+        if let Some(wav) = self.dub_block_wavs.get(&event_id).cloned() {
+            if wav.is_file() {
+                self.audio_player.play_oneshot_wav(&wav);
+            }
+        }
+    }
+
+    pub fn start_dubbing(&mut self) {
+        if self.is_busy() || self.vram_state != VramState::Idle {
+            return;
+        }
+        let Some(video_path) = self.source_video.clone() else {
+            self.status_msg = "Nenhum vídeo carregado para dublar.".into();
+            return;
+        };
+        let info = self.video_info.clone();
+        let mut events = self.ocr_events.clone();
+        let work_dir = self.session_dir.clone();
+        let cfg = self.dub_cfg.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let dl_prog = DownloadProgress::new(0);
+        let inbox = Arc::clone(&self.worker_inbox);
+
+        self.vram_state = VramState::TtsVulkan;
+        self.active_job = Some(ActiveJobKind::Dubbing);
+        self.worker_cancel = Some(Arc::clone(&cancel));
+        self.download_progress = Some(Arc::clone(&dl_prog));
+        self.busy_label = Some("Iniciando dublagem PT-BR...".into());
+        self.busy_progress = 0.02;
+
+        std::thread::spawn(move || {
+            let cb = |frac: f32, msg: &str| {
+                if let Ok(mut g) = inbox.lock() {
+                    g.push(WorkerEvent::Progress {
+                        fraction: frac,
+                        message: msg.to_string(),
+                    });
+                }
+            };
+            match run_dubbing_pipeline(
+                &video_path,
+                &info,
+                &mut events,
+                &work_dir,
+                &cfg,
+                Some(dl_prog),
+                cb,
+                Some(cancel.as_ref()),
+            ) {
+                Ok(outcome) => {
+                    if let Ok(mut g) = inbox.lock() {
+                        g.push(WorkerEvent::DubbingDone { events, outcome });
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = inbox.lock() {
+                        g.push(WorkerEvent::Error(e.to_string()));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn start_regenerate_dub_block(&mut self, event_id: usize) {
+        if self.is_busy() || self.vram_state != VramState::Idle {
+            return;
+        }
+        let info = self.video_info.clone();
+        let events = self.ocr_events.clone();
+        let work_dir = self.session_dir.clone();
+        let cfg = self.dub_cfg.clone();
+        let existing_wavs = self.dub_block_wavs.clone();
+        let bg_bed = self.dub_bg_bed_wav.clone();
+        let speaker_ref = self.dub_speaker_ref.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let dl_prog = DownloadProgress::new(0);
+        let inbox = Arc::clone(&self.worker_inbox);
+
+        self.vram_state = VramState::TtsVulkan;
+        self.active_job = Some(ActiveJobKind::DubBlockRegen);
+        self.worker_cancel = Some(Arc::clone(&cancel));
+        self.download_progress = Some(Arc::clone(&dl_prog));
+        self.busy_label = Some(format!("Regerando fala #{}...", event_id));
+        self.busy_progress = 0.05;
+
+        std::thread::spawn(move || {
+            let cb = |frac: f32, msg: &str| {
+                if let Ok(mut g) = inbox.lock() {
+                    g.push(WorkerEvent::Progress {
+                        fraction: frac,
+                        message: msg.to_string(),
+                    });
+                }
+            };
+            match regenerate_single_dub_block(
+                event_id,
+                &info,
+                &events,
+                &work_dir,
+                &cfg,
+                &existing_wavs,
+                bg_bed.as_deref(),
+                speaker_ref.as_ref(),
+                Some(dl_prog),
+                cb,
+                Some(cancel.as_ref()),
+            ) {
+                Ok((block_wav, dubbed_mix_wav)) => {
+                    if let Ok(mut g) = inbox.lock() {
+                        g.push(WorkerEvent::DubBlockRegenDone {
+                            event_id,
+                            block_wav,
+                            dubbed_mix_wav,
+                        });
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = inbox.lock() {
+                        g.push(WorkerEvent::Error(e.to_string()));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn set_custom_tts_model(&mut self, gguf: PathBuf) {
+        let mmproj = detect_companion_mmproj(&gguf);
+        let style_preset = self.dub_cfg.model.style_preset();
+        self.dub_cfg.model = TtsModelSelection::LocalFile {
+            model_path: gguf.clone(),
+            mmproj_path: mmproj,
+            style_preset,
+        };
+        self.status_msg = format!(
+            "Modelo TTS local selecionado: {}",
+            gguf.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+
     pub fn start_export(&mut self, out_path: PathBuf) {
         if self.is_busy() || self.vram_state != VramState::Idle {
             return;
@@ -1341,6 +1590,7 @@ impl StudioApp {
         let reframe = self.reframe.clone();
         let clean_method = self.clean_method;
         let export_cfg = self.export_cfg.clone();
+        let dubbed_audio = self.dubbed_mix_wav.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let inbox = Arc::clone(&self.worker_inbox);
 
@@ -1368,6 +1618,7 @@ impl StudioApp {
                 &reframe,
                 clean_method,
                 &export_cfg,
+                dubbed_audio.as_deref(),
                 Some(&mut cb),
                 Some(cancel),
             ) {
@@ -1407,6 +1658,11 @@ impl StudioApp {
                 .ocr_events
                 .get(self.selected_event_idx)
                 .map(|e| e.translated_text.clone())
+                .unwrap_or_default(),
+            EditField::SubDubScript => self
+                .ocr_events
+                .get(self.selected_event_idx)
+                .map(|e| e.effective_dub_text().to_string())
                 .unwrap_or_default(),
             EditField::SubStartMs => self
                 .ocr_events
@@ -1466,6 +1722,11 @@ impl StudioApp {
                 if let Some(ev) = self.ocr_events.get_mut(self.selected_event_idx) {
                     ev.translated_text = buf;
                     self.bump_ass_preview();
+                }
+            }
+            EditField::SubDubScript => {
+                if let Some(ev) = self.ocr_events.get_mut(self.selected_event_idx) {
+                    ev.dub_script = buf;
                 }
             }
             EditField::SubStartMs => {

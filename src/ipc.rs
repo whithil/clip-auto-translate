@@ -475,6 +475,7 @@ pub fn handle_gui_ipc_request(app: &mut StudioApp, req: GuiIpcRequest) -> (GuiIp
                     "ingest" => Some(AppScene::Ingest),
                     "detect" | "detectclean" => Some(AppScene::DetectClean),
                     "translate" | "translateai" => Some(AppScene::TranslateAi),
+                    "dub" | "dubbing" | "dubbingai" => Some(AppScene::DubbingAi),
                     "studio" | "studioexport" => Some(AppScene::StudioExport),
                     _ => None,
                 };

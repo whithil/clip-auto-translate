@@ -147,6 +147,7 @@ pub fn apply_control_command(app: &mut StudioApp, cmd: ControlCommand) -> bool {
                 "ingest" => AppScene::Ingest,
                 "detect" | "detectclean" => AppScene::DetectClean,
                 "translate" | "translateai" => AppScene::TranslateAi,
+                "dub" | "dubbing" | "dubbingai" => AppScene::DubbingAi,
                 "studio" | "studioexport" => AppScene::StudioExport,
                 _ => return false,
             };

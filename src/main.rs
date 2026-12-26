@@ -1,6 +1,7 @@
 mod ass;
 mod audio;
 mod control;
+mod dubbing;
 mod exporter;
 mod ingest;
 mod inpaint;
@@ -127,6 +128,39 @@ enum Commands {
         out: PathBuf,
     },
 
+    /// Synthesize expressive PT-BR AI dubbing (Kitten-ASR emotions + Vulkan llama-server /tts)
+    Dub {
+        #[arg(long)]
+        video: PathBuf,
+        #[arg(long)]
+        ocr: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliTtsModel::Qwen3Tts17b)]
+        model: CliTtsModel,
+        /// Optional custom local TTS .gguf file (overrides --model preset)
+        #[arg(long)]
+        gguf: Option<PathBuf>,
+        /// Optional companion mmproj .gguf for custom TTS model
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        /// Enable Kitten-ASR Enhanced ONNX emotion/delivery analysis from original audio
+        #[arg(long, default_value_t = true)]
+        kitten_emotions: bool,
+        /// Only run Kitten-ASR emotion analysis and write enriched YAML to --out (skips TTS)
+        #[arg(long, default_value_t = false)]
+        emotions_only: bool,
+        /// Preserve vocal-attenuated background music/SFX underneath PT-BR dub
+        #[arg(long, default_value_t = true)]
+        preserve_bg: bool,
+        /// Background bed volume ratio (0.0..1.0)
+        #[arg(long, default_value_t = 0.35)]
+        bg_volume: f32,
+        /// Optional custom speaker reference WAV/MP3 for voice cloning
+        #[arg(long)]
+        voice_sample: Option<PathBuf>,
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+
     /// Export final localized video (or .ass/.srt) via ffmpeg
     Export {
         #[arg(long)]
@@ -178,6 +212,23 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliTtsModel {
+    Qwen3Tts17b,
+    Zonos3Mini,
+    FishS2Pro,
+}
+
+impl From<CliTtsModel> for dubbing::tts_engine::TtsPreset {
+    fn from(v: CliTtsModel) -> Self {
+        match v {
+            CliTtsModel::Qwen3Tts17b => Self::Qwen3Tts17B,
+            CliTtsModel::Zonos3Mini => Self::Zonos3Mini,
+            CliTtsModel::FishS2Pro => Self::FishS2Pro,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -547,6 +598,90 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Some(Commands::Dub {
+            video,
+            ocr,
+            model,
+            gguf,
+            mmproj,
+            kitten_emotions,
+            emotions_only,
+            preserve_bg,
+            bg_volume,
+            voice_sample,
+            out,
+        }) => {
+            let info = ingest::probe_video(&video)?;
+            let mut events = subtitles::load_subtitle_file(&ocr)?;
+            let sess = model::create_session_dir()?;
+            let mut cb = |p: f32, msg: &str| eprintln!("[{:3.0}%] {}", p * 100.0, msg);
+
+            if emotions_only {
+                let vocals_16k = sess.join("vocals_16k.wav");
+                dubbing::mixer::extract_audio_16k_mono(&video, &vocals_16k)?;
+                let n = dubbing::kitten_asr::analyze_clip_emotions(
+                    &vocals_16k,
+                    &mut events,
+                    None,
+                    &mut cb,
+                    None,
+                )?;
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                subtitles::save_ocr_cache_yaml(&out, &info, &events)?;
+                let _ = std::fs::remove_dir_all(&sess);
+                eprintln!("Kitten-ASR analisou {} blocos -> {}", n, out.display());
+                return Ok(());
+            }
+
+            let style_preset: dubbing::tts_engine::TtsPreset = model.into();
+            let selection = if let Some(g) = gguf {
+                dubbing::tts_engine::TtsModelSelection::LocalFile {
+                    model_path: g,
+                    mmproj_path: mmproj,
+                    style_preset,
+                }
+            } else {
+                dubbing::tts_engine::TtsModelSelection::Preset(style_preset)
+            };
+            let cfg = dubbing::DubbingConfig {
+                model: selection,
+                use_kitten_emotions: kitten_emotions,
+                preserve_background: preserve_bg,
+                bg_volume: bg_volume.clamp(0.0, 1.0),
+                voice_mode: match voice_sample {
+                    Some(p) => dubbing::DubVoiceMode::CustomSample(p),
+                    None => dubbing::DubVoiceMode::CloneOriginalSpeaker,
+                },
+            };
+            let outcome = dubbing::run_dubbing_pipeline(
+                &video,
+                &info,
+                &mut events,
+                &sess,
+                &cfg,
+                None,
+                &mut cb,
+                None,
+            )?;
+            if let Some(parent) = out.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::copy(&outcome.dubbed_mix_wav, &out)?;
+            let _ = std::fs::remove_dir_all(&sess);
+            eprintln!(
+                "Dublagem PT-BR concluída ({} falas, {} emoções) -> {}",
+                outcome.blocks_synthesized,
+                outcome.emotions_detected,
+                out.display()
+            );
+            Ok(())
+        }
         Some(Commands::Export {
             video,
             ass: sub_path,
@@ -573,6 +708,7 @@ fn main() -> Result<()> {
                 crf,
                 encoder: VideoEncoderChoice::CpuX264,
                 include_audio: true,
+                audio_track: model::ExportAudioTrack::Original,
             };
             let mut cb = |p: f32, msg: &str| eprintln!("[{:3.0}%] {}", p * 100.0, msg);
             exporter::export_project(
@@ -584,6 +720,7 @@ fn main() -> Result<()> {
                 &reframe_cfg,
                 clean_method.into(),
                 &export_cfg,
+                None,
                 Some(&mut cb),
                 None,
             )?;
@@ -688,6 +825,7 @@ fn main() -> Result<()> {
                 &ReframeConfig::default(),
                 clean_method.into(),
                 &ExportConfig::default(),
+                None,
                 Some(&mut cb),
                 None,
             )?;

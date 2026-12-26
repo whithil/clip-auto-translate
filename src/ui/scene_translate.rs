@@ -398,16 +398,16 @@ pub fn render_scene_translate(app: &StudioApp, cx: &mut Context<StudioApp>) -> i
                                     .into_any_element()
                                 })
                                 .child(wizard_next_button(
-                                    "s3-next-studio",
+                                    "s3-next-dubbing",
                                     if app.is_busy() {
                                         app.active_job_short_label()
                                     } else {
-                                        "Avançar para Estúdio & Export"
+                                        "Avançar para Dublagem IA"
                                     },
                                     app.any_job_progress(),
-                                    HelpTopic::NextToStudio,
+                                    HelpTopic::NextToDubbing,
                                     |this, _, _, cx| {
-                                        this.request_scene_transition(AppScene::StudioExport);
+                                        this.request_scene_transition(AppScene::DubbingAi);
                                         cx.notify();
                                     },
                                     cx,

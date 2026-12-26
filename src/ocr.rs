@@ -395,6 +395,7 @@ pub fn run_video_ocr(
         if let Some(ref mut cb) = on_progress {
             cb(0.88, "Refinando bordas frame-a-frame...");
         }
+        let _ = apply_physical_pre_arbitration(&mut events, info.width, info.height);
         let _ = refine_event_boundaries_frame_exact(
             video_path,
             info,
@@ -402,6 +403,7 @@ pub fn run_video_ocr(
             &mut events,
             cancelled.as_deref(),
         );
+        clamp_overlapping_same_slot_ends(&mut events);
     }
 
     if let Some(ref mut cb) = on_progress {
@@ -716,7 +718,6 @@ fn cluster_frame_detections(dets: &[FrameOcrDetection], img: &RgbImage) -> Vec<F
     if dets.is_empty() {
         return Vec::new();
     }
-    let w = img.width().max(1);
     let h = img.height().max(1);
 
     // Pre-merge horizontally adjacent word boxes on the same baseline
@@ -727,7 +728,7 @@ fn cluster_frame_detections(dets: &[FrameOcrDetection], img: &RgbImage) -> Vec<F
     for det in sorted {
         let mut best_group: Option<usize> = None;
         for (gi, grp) in groups.iter().enumerate() {
-            if belongs_to_same_block(grp, &det, w) {
+            if belongs_to_same_block(grp, &det, img) {
                 best_group = Some(gi);
                 break;
             }
@@ -841,12 +842,82 @@ pub fn compute_text_pixel_mad(
     Some(mean_mad)
 }
 
-fn belongs_to_same_block(grp: &[FrameOcrDetection], cand: &FrameOcrDetection, img_w: u32) -> bool {
+/// Classify a single OCR line's text-on-background polarity:
+/// `Some(true)` = dark text on bright box (e.g. white shirt error dialog),
+/// `Some(false)` = bright text on dark/outlined background (e.g. standard white caption),
+/// `None` = ambiguous / low contrast.
+fn line_is_dark_on_light(img: &RgbImage, bbox: [u32; 4]) -> Option<bool> {
+    let w = img.width();
+    let h = img.height();
+    let [x0, y0, x1, y1] = bbox;
+    if x1 <= x0 + 6 || y1 <= y0 + 6 || w == 0 || h == 0 {
+        return None;
+    }
+    let x1c = x1.saturating_sub(1).min(w - 1);
+    let y1c = y1.saturating_sub(1).min(h - 1);
+    let mut border_sum = 0.0f32;
+    let mut border_cnt = 0u32;
+    for x in (x0..=x1c).step_by(2) {
+        for y in [y0.min(h - 1), y1c] {
+            let p = img.get_pixel(x, y).0;
+            border_sum += 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+            border_cnt += 1;
+        }
+    }
+    if border_cnt == 0 {
+        return None;
+    }
+    let bg_luma = border_sum / border_cnt as f32;
+
+    let mut interior = Vec::new();
+    for y in (y0 + 1..y1c).step_by(2) {
+        for x in (x0 + 1..x1c).step_by(2) {
+            let p = img.get_pixel(x, y).0;
+            interior.push(0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32);
+        }
+    }
+    if interior.len() < 12 {
+        return None;
+    }
+    interior.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p15 = interior[(interior.len() * 15) / 100];
+    let p85 = interior[(interior.len() * 85) / 100];
+
+    if bg_luma >= 155.0 && p15 <= 125.0 {
+        Some(true) // dark letters on bright white/light box
+    } else if p85 >= 180.0 && bg_luma <= 145.0 {
+        Some(false) // bright white/yellow letters on darker or dark-outlined background
+    } else {
+        None
+    }
+}
+
+fn belongs_to_same_block(grp: &[FrameOcrDetection], cand: &FrameOcrDetection, img: &RgbImage) -> bool {
+    let img_w = img.width().max(1);
     let cand_h = cand.bbox[3].saturating_sub(cand.bbox[1]).max(8) as f32;
     let cand_cx = (cand.bbox[0] + cand.bbox[2]) as f32 * 0.5;
     let cand_w = cand.bbox[2].saturating_sub(cand.bbox[0]).max(1) as f32;
+    let cand_pol = line_is_dark_on_light(img, cand.bbox);
+    let cand_fg_luma = sample_text_fg_color(img, &[cand.bbox], cand.bbox)
+        .map(|c| 0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32);
 
     for existing in grp {
+        if let (Some(cp), Some(ep)) = (cand_pol, line_is_dark_on_light(img, existing.bbox)) {
+            if cp != ep {
+                // Never glue a dark-on-white shirt/dialog print onto a light-on-dark caption!
+                continue;
+            }
+        }
+        if let (Some(cl), Some(el)) = (
+            cand_fg_luma,
+            sample_text_fg_color(img, &[existing.bbox], existing.bbox)
+                .map(|c| 0.299 * c.r as f32 + 0.587 * c.g as f32 + 0.114 * c.b as f32),
+        ) {
+            if (cl - el).abs() >= 70.0 {
+                // Opposite letter foreground luminance (e.g. dark shirt text ~85 vs white caption ~250)
+                continue;
+            }
+        }
         let ex_h = existing.bbox[3].saturating_sub(existing.bbox[1]).max(8) as f32;
         let avg_h = (ex_h + cand_h) * 0.5;
         // Vertical gap between the two lines
@@ -1398,16 +1469,25 @@ fn consolidate_ocr_timeline(
                 let prefix_merge = (same_top && (same_left || iou >= 0.12))
                     && is_cumulative_extension(&a.text, &b.text);
 
+                let a_inside_b = a.bbox[0] + 12 >= b.bbox[0]
+                    && a.bbox[2] <= b.bbox[2] + 12
+                    && a.bbox[1] + 12 >= b.bbox[1]
+                    && a.bbox[3] <= b.bbox[3] + 12;
+                let b_inside_a = b.bbox[0] + 12 >= a.bbox[0]
+                    && b.bbox[2] <= a.bbox[2] + 12
+                    && b.bbox[1] + 12 >= a.bbox[1]
+                    && b.bbox[3] <= a.bbox[3] + 12;
+
                 // Case 2: `a` is an earlier single-line fragment contained inside `b`'s multi-line block
                 let a_contained_in_b = !prefix_merge
                     && b.line_bboxes.len() >= 2
                     && a.bbox[1] + 12 >= b.bbox[1]
                     && a.bbox[3] <= b.bbox[3] + 12
-                    && (same_left || iou >= 0.15)
+                    && (same_left || iou >= 0.15 || a_inside_b)
                     && {
                         let an = normalize_for_prefix(&a.text);
                         let bn = normalize_for_prefix(&b.text);
-                        an.chars().count() >= 4
+                        an.chars().count() >= 3
                             && bn.chars().count() > an.chars().count() + 4
                             && (bn.contains(&an) || prefix_similarity(&an, &bn) >= 0.80)
                     };
@@ -1418,11 +1498,11 @@ fn consolidate_ocr_timeline(
                     && a.line_bboxes.len() >= 2
                     && b.bbox[1] + 12 >= a.bbox[1]
                     && b.bbox[3] <= a.bbox[3] + 12
-                    && (same_left || iou >= 0.15)
+                    && (same_left || iou >= 0.15 || b_inside_a)
                     && {
                         let an = normalize_for_prefix(&a.text);
                         let bn = normalize_for_prefix(&b.text);
-                        bn.chars().count() >= 4
+                        bn.chars().count() >= 3
                             && an.chars().count() > bn.chars().count() + 4
                             && (an.contains(&bn) || prefix_similarity(&bn, &an) >= 0.80)
                     };
@@ -1487,7 +1567,7 @@ fn consolidate_ocr_timeline(
     });
     finished.sort_by_key(|t| (t.start_ms, t.bbox[1]));
 
-    finished
+    let mut events = finished
         .into_iter()
         .enumerate()
         .map(|(i, mut c)| {
@@ -1498,8 +1578,18 @@ fn consolidate_ocr_timeline(
                     .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 c.mad_samples[c.mad_samples.len() / 4]
             };
+            let motion_jitter_px = if c.jitter_samples > 0 {
+                c.jitter_sum / c.jitter_samples as f32
+            } else {
+                0.0
+            };
             let final_chars = c.text.chars().count().max(1) as f32;
-            let reveal_steps: Vec<RevealStep> = if c.reveal_raw.len() >= 2 {
+            // Only promote to Progressive reveal when physically stable like a digital overlay;
+            // moving shirt/prop prints must NEVER be promoted to `reveal_steps`.
+            let reveal_steps: Vec<RevealStep> = if c.reveal_raw.len() >= 2
+                && motion_jitter_px <= 5.5
+                && pixel_instability < 18.0
+            {
                 c.reveal_raw.sort_by_key(|r| r.0);
                 let mut steps: Vec<RevealStep> = Vec::new();
                 for (ts, chars, bx) in &c.reveal_raw {
@@ -1553,17 +1643,60 @@ fn consolidate_ocr_timeline(
                 offset_y_px: 0,
                 text_align: auto_align,
                 ass_override: String::new(),
-                motion_jitter_px: if c.jitter_samples > 0 {
-                    c.jitter_sum / c.jitter_samples as f32
-                } else {
-                    0.0
-                },
+                motion_jitter_px,
                 pixel_instability,
                 filter_reason: None,
                 reveal_steps,
+                dub_script: String::new(),
+                dub_emotion: None,
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    clamp_overlapping_same_slot_ends(&mut events);
+    events
+}
+
+/// Prevent consecutive same-slot captions from overlapping at cut boundaries in fast preview,
+/// timeline bar, dubbing, and ASS export.
+pub fn clamp_overlapping_same_slot_ends(events: &mut [SubtitleEvent]) {
+    let n = events.len();
+    for i in 0..n {
+        if !events[i].enabled {
+            continue;
+        }
+        let a_start = events[i].start_ms;
+        let mut a_end = events[i].end_ms;
+        let a_box = events[i].bbox_px;
+        for j in 0..n {
+            if i == j || !events[j].enabled {
+                continue;
+            }
+            let b_start = events[j].start_ms;
+            if b_start <= a_start || b_start >= a_end {
+                continue;
+            }
+            let same_slot = match (a_box, events[j].bbox_px) {
+                (Some(ba), Some(bb)) => {
+                    let h_inter = ba[2].min(bb[2]).saturating_sub(ba[0].max(bb[0])) as f32;
+                    let min_w = ba[2]
+                        .saturating_sub(ba[0])
+                        .min(bb[2].saturating_sub(bb[0]))
+                        .max(1) as f32;
+                    let v_overlap_or_close = ba[1] <= bb[3] + 20 && bb[1] <= ba[3] + 20;
+                    let same_label_stacked = !events[i].block_label.is_empty()
+                        && events[i].block_label == events[j].block_label
+                        && (h_inter / min_w) >= 0.60
+                        && v_overlap_or_close;
+                    bbox_iou(ba, bb) >= 0.30 || same_vertical_band(ba, bb) || same_label_stacked
+                }
+                _ => !events[i].block_label.is_empty() && events[i].block_label == events[j].block_label,
+            };
+            if same_slot {
+                a_end = a_end.min(b_start).max(a_start + 60);
+            }
+        }
+        events[i].end_ms = a_end;
+    }
 }
 
 /// Returns `true` when two bounding boxes occupy the same horizontal caption band
@@ -1612,7 +1745,7 @@ fn refine_event_boundaries_frame_exact(
                 e.end_ms,
                 e.bbox_px,
                 e.block_label.clone(),
-                is_watermark_or_handle(&e.raw_text),
+                !e.enabled || is_watermark_or_handle(&e.raw_text),
             )
         })
         .collect();
@@ -1646,7 +1779,19 @@ fn refine_event_boundaries_frame_exact(
                 continue;
             }
             let same_band = match (ev.bbox_px, *ob) {
-                (Some(a), Some(b)) => same_vertical_band(a, b),
+                (Some(a), Some(b)) => {
+                    let h_inter = a[2].min(b[2]).saturating_sub(a[0].max(b[0])) as f32;
+                    let min_w = a[2]
+                        .saturating_sub(a[0])
+                        .min(b[2].saturating_sub(b[0]))
+                        .max(1) as f32;
+                    let v_close = a[1] <= b[3] + 25 && b[1] <= a[3] + 25;
+                    let stacked = !ev.block_label.is_empty()
+                        && ev.block_label == *ol
+                        && (h_inter / min_w) >= 0.60
+                        && v_close;
+                    same_vertical_band(a, b) || stacked
+                }
                 _ => !ev.block_label.is_empty() && ev.block_label == *ol,
             };
             if !same_band {
@@ -1686,7 +1831,11 @@ fn refine_event_boundaries_frame_exact(
         } else {
             ev.start_ms.saturating_sub(lookback).max(min_start_clamp)
         };
-        let win_end = (ev.end_ms + step_ms + 250).min(max_end_clamp.saturating_add(frame_ms * 2));
+        let win_end = if is_inc {
+            (ev.end_ms + step_ms + 250).min(max_end_clamp.saturating_add(frame_ms * 2))
+        } else {
+            (ev.end_ms + 2500).min(max_end_clamp.saturating_add(frame_ms * 2))
+        };
         specs.push(EventScanSpec {
             ev_idx: idx,
             is_incremental: is_inc,
@@ -1726,6 +1875,9 @@ fn refine_event_boundaries_frame_exact(
         .ok_or_else(|| anyhow!("stdout ffmpeg indisponível"))?;
     let frame_bytes = (sw as usize) * (sh as usize) * 3;
     let mut buf = vec![0u8; frame_bytes];
+    let mut prev_buf = vec![0u8; frame_bytes];
+    let mut has_prev_buf = false;
+    let mut scene_cuts: Vec<u64> = Vec::new();
     let mut frame_idx = 0usize;
 
     loop {
@@ -1741,6 +1893,26 @@ fn refine_event_boundaries_frame_exact(
             break;
         }
         let ts_ms = ((frame_idx as f64 / fps) * 1000.0).round() as u64;
+        if has_prev_buf {
+            // Fast global scene-cut detector (sample every 8th pixel, ~0.1ms/frame)
+            let mut diff_sum = 0u64;
+            let mut diff_cnt = 0u64;
+            let mut off = 0usize;
+            while off + 2 < frame_bytes {
+                let d = (buf[off] as i32 - prev_buf[off] as i32).abs()
+                    + (buf[off + 1] as i32 - prev_buf[off + 1] as i32).abs()
+                    + (buf[off + 2] as i32 - prev_buf[off + 2] as i32).abs();
+                diff_sum += d as u64;
+                diff_cnt += 3;
+                off += 24;
+            }
+            if diff_cnt > 0 && (diff_sum as f32 / diff_cnt as f32) >= 18.0 {
+                scene_cuts.push(ts_ms);
+            }
+        }
+        prev_buf.copy_from_slice(&buf);
+        has_prev_buf = true;
+
         for sp in &mut specs {
             if ts_ms >= sp.win_start && ts_ms <= sp.win_end {
                 let (score, active_box) =
@@ -1751,6 +1923,9 @@ fn refine_event_boundaries_frame_exact(
         frame_idx += 1;
     }
     let _ = child.wait();
+    let has_scene_cut_between = |t0: u64, t1: u64| -> bool {
+        scene_cuts.iter().any(|&c| c > t0 && c <= t1)
+    };
 
     for sp in specs {
         if sp.samples.len() < 3 {
@@ -1929,12 +2104,15 @@ fn refine_event_boundaries_frame_exact(
             }
             let thresh = (ref_score as f32 * 0.18).max(8.0) as u32;
 
-            // Walk backward from confirmed start, stopping at first drop < thresh or valley/clamp
+            // Walk backward from confirmed start, stopping at scene cut, drop < thresh, or valley/clamp
             if let Some(anchor_i) = sp.samples.iter().position(|(t, _, _)| *t >= ev.start_ms) {
                 let mut first_i = anchor_i;
                 let mut min_seen = sp.samples[anchor_i].1;
                 for i in (0..=anchor_i).rev() {
                     if sp.samples[i].0 < sp.min_start_clamp {
+                        break;
+                    }
+                    if i < anchor_i && has_scene_cut_between(sp.samples[i].0, sp.samples[i + 1].0) {
                         break;
                     }
                     let s = sp.samples[i].1;
@@ -1952,13 +2130,16 @@ fn refine_event_boundaries_frame_exact(
                 ev.start_ms = sp.samples[first_i].0;
             }
 
-            // Walk forward from confirmed last OCR frame, stopping at first drop < thresh or valley/clamp
+            // Walk forward from confirmed last OCR frame, stopping at scene cut, drop < thresh, or valley/clamp
             let confirm_tail = ev.end_ms.saturating_sub(step_ms);
             if let Some(anchor_i) = sp.samples.iter().rposition(|(t, _, _)| *t <= confirm_tail) {
                 let mut last_i = anchor_i;
                 let mut min_seen = sp.samples[anchor_i].1;
                 for i in anchor_i..sp.samples.len() {
                     if sp.samples[i].0 >= sp.max_end_clamp {
+                        break;
+                    }
+                    if i > anchor_i && has_scene_cut_between(sp.samples[i - 1].0, sp.samples[i].0) {
                         break;
                     }
                     let s = sp.samples[i].1;
@@ -1975,6 +2156,7 @@ fn refine_event_boundaries_frame_exact(
                 let snapped_end = (sp.samples[last_i].0 + frame_ms).min(sp.max_end_clamp);
                 ev.end_ms = snapped_end.max(ev.start_ms + 120);
             }
+            ev.end_ms = ev.end_ms.min(sp.max_end_clamp).max(ev.start_ms + 120);
         }
     }
 
@@ -2293,8 +2475,11 @@ pub fn apply_physical_pre_arbitration(
         }
 
         // Verified repeating digital caption families (e.g. "19 year olds in 2005" -> "2015" -> "2025")
-        // are mathematically guaranteed not to be static physical shirt/wall prints.
-        if is_in_repeating_caption_family(idx, &snapshot, video_w, video_h) {
+        // are mathematically guaranteed not to be static physical shirt/wall prints — ONLY when physically steady!
+        if ev.motion_jitter_px <= 3.5
+            && ev.pixel_instability < 18.0
+            && is_in_repeating_caption_family(idx, &snapshot, video_w, video_h)
+        {
             continue;
         }
 
@@ -2354,13 +2539,12 @@ pub fn apply_physical_pre_arbitration(
             ev.enabled = false;
             ev.filter_reason = Some("Auto: Marca d'água / UI".into());
             is_filter_suspect = true;
-        } else if ev.motion_jitter_px > jitter_thresh && !ev.has_box_bg {
+        } else if ev.motion_jitter_px > jitter_thresh {
             ev.enabled = false;
             ev.filter_reason = Some("Auto: Texto em movimento".into());
             is_filter_suspect = true;
-        } else if ev.pixel_instability >= 24.0
-            && ev.motion_jitter_px >= 3.0
-            && !ev.has_box_bg
+        } else if (ev.pixel_instability >= 24.0 && ev.motion_jitter_px >= 3.0
+            || ev.pixel_instability >= 35.0 && ev.motion_jitter_px >= 1.0)
             && ev.reveal_steps.len() < 2
         {
             ev.enabled = false;
@@ -2368,14 +2552,14 @@ pub fn apply_physical_pre_arbitration(
             is_filter_suspect = true;
         }
 
-        if ev.pixel_instability >= 13.0 && !ev.has_box_bg {
+        if ev.pixel_instability >= 13.0 {
             is_filter_suspect = true;
         }
 
         if ev.confidence < 0.78 {
             is_filter_suspect = true;
         }
-        if is_all_caps_phrase(&ev.raw_text) && mixed_case_count >= 2 && !ev.has_box_bg {
+        if is_all_caps_phrase(&ev.raw_text) && mixed_case_count >= 2 {
             is_filter_suspect = true;
         }
         if !ev.block_label.is_empty()
@@ -2407,6 +2591,66 @@ pub fn apply_physical_pre_arbitration(
 
         if is_filter_suspect {
             filter_suspect_ids.push(ev.id);
+        }
+    }
+
+    // Propagate confirmed physical scene/shirt prints to sibling fragments of the exact same
+    // printed object (e.g. brief still frames of "I DO NOT WANT TO" / "ERROR:" on a shirt).
+    let confirmed_prints: Vec<(String, Option<[u32; 4]>)> = events
+        .iter()
+        .filter(|e| {
+            !e.enabled
+                && e.filter_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Estampa") || r.contains("movimento"))
+        })
+        .map(|e| (e.raw_text.clone(), e.bbox_px))
+        .collect();
+    if !confirmed_prints.is_empty() {
+        for ev in events.iter_mut() {
+            if !ev.enabled {
+                continue;
+            }
+            let ev_words: Vec<String> = ev
+                .raw_text
+                .split_whitespace()
+                .map(|w| {
+                    w.chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect::<String>()
+                        .to_ascii_uppercase()
+                })
+                .filter(|w| w.len() >= 3)
+                .collect();
+            let matches_print = confirmed_prints.iter().any(|(pt, pbox)| {
+                let sim = normalized_similarity(&ev.raw_text, pt) >= 0.45;
+                let shared_words = if !sim && ev_words.len() >= 2 {
+                    let pt_up = pt.to_ascii_uppercase();
+                    ev_words.iter().filter(|w| pt_up.contains(w.as_str())).count() >= 2
+                } else {
+                    false
+                };
+                if !sim && !shared_words {
+                    return false;
+                }
+                match (ev.bbox_px, *pbox) {
+                    (Some(eb), Some(pb)) => {
+                        let ecx = (eb[0] + eb[2]) as f32 * 0.5;
+                        let ecy = (eb[1] + eb[3]) as f32 * 0.5;
+                        let pcx = (pb[0] + pb[2]) as f32 * 0.5;
+                        let pcy = (pb[1] + pb[3]) as f32 * 0.5;
+                        (ecx - pcx).abs() <= video_w as f32 * 0.25
+                            && (ecy - pcy).abs() <= video_h as f32 * 0.15
+                    }
+                    _ => true,
+                }
+            });
+            if matches_print {
+                ev.enabled = false;
+                ev.reveal_steps.clear();
+                ev.filter_reason = Some("Auto: Estampa / texto na cena".into());
+                filter_suspect_ids.push(ev.id);
+            }
         }
     }
 
@@ -2577,6 +2821,8 @@ mod tests {
                 pixel_instability: 0.0,
                 filter_reason: None,
                 reveal_steps: Vec::new(),
+                dub_script: String::new(),
+                dub_emotion: None,
             }
         };
 
@@ -2753,6 +2999,8 @@ mod tests {
                 pixel_instability: 0.0,
                 filter_reason: None,
                 reveal_steps: Vec::new(),
+                dub_script: String::new(),
+                dub_emotion: None,
             }
         };
         let mut evs = vec![
@@ -2765,5 +3013,96 @@ mod tests {
         let _ = apply_physical_pre_arbitration(&mut evs, 1080, 1920);
         assert!(!evs[2].enabled, "Persistent tiny-font watermark GNEUROGLOBE must be auto-disabled");
         assert!(evs[0].enabled && evs[1].enabled && evs[3].enabled && evs[4].enabled);
+    }
+
+    #[test]
+    fn test_belongs_to_same_block_separates_dark_shirt_from_light_caption() {
+        let mut img = RgbImage::from_pixel(480, 854, image::Rgb([60, 85, 115]));
+        // White shirt error dialog [240..420, 460..500] with dark black text pixels inside
+        for y in 460..500 {
+            for x in 240..420 {
+                let is_stroke = (y >= 472 && y <= 488) && ((x / 4) % 2 == 0);
+                let col = if is_stroke { [25, 25, 28] } else { [242, 244, 248] };
+                img.put_pixel(x, y, image::Rgb(col));
+            }
+        }
+        // White caption [140..420, 510..550] with dark outline border & bright white strokes
+        for y in 510..550 {
+            for x in 140..420 {
+                let is_border = y <= 513 || y >= 547 || x <= 143 || x >= 417;
+                let is_stroke = !is_border && ((x / 4) % 2 == 0);
+                let col = if is_border {
+                    [15, 15, 18]
+                } else if is_stroke {
+                    [250, 250, 252]
+                } else {
+                    [30, 35, 45]
+                };
+                img.put_pixel(x, y, image::Rgb(col));
+            }
+        }
+        let shirt = FrameOcrDetection {
+            bbox: [240, 460, 420, 500],
+            text: "I DO NOT WANT TO".into(),
+            confidence: 0.90,
+        };
+        let caption = FrameOcrDetection {
+            bbox: [140, 510, 420, 550],
+            text: "wow I just created my own iPhone app".into(),
+            confidence: 0.97,
+        };
+        assert!(
+            !belongs_to_same_block(&[shirt], &caption, &img),
+            "Dark-on-white shirt dialog must NEVER merge with white-on-dark caption below it"
+        );
+    }
+
+    #[test]
+    fn test_boxed_moving_shirt_print_is_flagged_and_same_slot_clamped() {
+        let mk = |id: usize, start: u64, end: u64, text: &str, bbox: [u32; 4], box_bg: bool, jitter: f32, mad: f32| {
+            SubtitleEvent {
+                id,
+                start_ms: start,
+                end_ms: end,
+                raw_text: text.into(),
+                translated_text: String::new(),
+                confidence: 0.95,
+                bbox_px: Some(bbox),
+                line_bboxes_px: vec![bbox],
+                estimated_font_px: Some(36.0),
+                fg_color: None,
+                bold_original: None,
+                has_box_bg: box_bg,
+                box_bg_color: None,
+                block_label: "Centro".into(),
+                enabled: true,
+                font_scale: 1.0,
+                offset_x_px: 0,
+                offset_y_px: 0,
+                text_align: None,
+                ass_override: String::new(),
+                motion_jitter_px: jitter,
+                pixel_instability: mad,
+                filter_reason: None,
+                reveal_steps: Vec::new(),
+                dub_script: String::new(),
+                dub_emotion: None,
+            }
+        };
+
+        let mut evs = vec![
+            mk(1, 0, 5600, "19 year olds in 2005", [100, 420, 380, 500], true, 0.4, 2.0),
+            mk(2, 4770, 9500, "19 year olds in 2015", [100, 420, 380, 500], true, 0.5, 2.5),
+            // Moving white-boxed shirt print with real jitter & pixel instability
+            mk(3, 5500, 7200, "ERROR: I DO NOT WANT TO", [260, 500, 410, 540], true, 4.5, 28.0),
+        ];
+        clamp_overlapping_same_slot_ends(&mut evs);
+        assert_eq!(
+            evs[0].end_ms, 4770,
+            "2005 caption must end when 2015 starts so 00:05.50 never double-stacks"
+        );
+        let _ = apply_physical_pre_arbitration(&mut evs, 480, 854);
+        assert!(evs[0].enabled && evs[1].enabled, "Static repeating boxed pills must stay enabled");
+        assert!(!evs[2].enabled, "Moving white-boxed shirt print must be auto-disabled");
     }
 }

@@ -1155,6 +1155,11 @@ fn call_mcp_tool(session: &mut McpSession, name: &str, args: &Value) -> Result<V
                 crf,
                 encoder,
                 include_audio,
+                audio_track: if include_audio {
+                    crate::model::ExportAudioTrack::Original
+                } else {
+                    crate::model::ExportAudioTrack::Mute
+                },
             };
             export_project(
                 &vid,
@@ -1165,6 +1170,7 @@ fn call_mcp_tool(session: &mut McpSession, name: &str, args: &Value) -> Result<V
                 &session.reframe,
                 session.clean_method,
                 &cfg,
+                None,
                 None,
                 None,
             )?;
@@ -1480,6 +1486,8 @@ mod tests {
             pixel_instability: 0.0,
             filter_reason: None,
             reveal_steps: Vec::new(),
+            dub_script: String::new(),
+            dub_emotion: None,
         });
 
         let curate_resp = handle_jsonrpc_message(

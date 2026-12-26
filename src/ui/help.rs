@@ -1,3 +1,4 @@
+use crate::dubbing::tts_engine::TtsPreset;
 use crate::llm::{ModelPreset, TargetLang};
 use crate::model::{
     AppScene, AspectPreset, BrowserCookieChoice, CleanMethod, EditorialProfile, ExportFormat,
@@ -62,11 +63,25 @@ pub enum HelpTopic {
     PickLocalGguf,
     ContextBrief,
     TranslateCta,
+    NextToDubbing,
     NextToStudio,
     TranslationRowEdit,
     TranslationRowSelect,
 
-    // Scene 4: Studio & Canvas
+    // Scene 4: Expressive PT-BR Dubbing (Optional)
+    DubTtsPreset(TtsPreset),
+    DubLocalGguf,
+    DubKittenEmotions,
+    DubPreserveBg,
+    DubBgVolume,
+    DubVoiceMode,
+    DubGenerateCta,
+    DubAuditionBlock,
+    DubRegenBlock,
+    DubScriptEdit,
+    DubAudioAbSwitch,
+
+    // Scene 5: Studio & Canvas
     StudioRailSubtitles,
     StudioRailExport,
     StudioRailStyle,
@@ -195,8 +210,11 @@ impl HelpTopic {
             Self::Scene(AppScene::TranslateAi) => {
                 "Etapa 3: Traduza as falas e títulos para português natural usando IA local (gratuita e offline)."
             }
+            Self::Scene(AppScene::DubbingAi) => {
+                "Etapa 4 (Opcional): Gere dublagem expressiva em português com clonagem de voz e emoções detectadas do áudio original, ou pule direto para o Estúdio."
+            }
             Self::Scene(AppScene::StudioExport) => {
-                "Etapa 4: Ajuste visual, fonte e formato (9:16, 1:1, 16:9) e salve o vídeo final pronto para postar."
+                "Etapa 5: Ajuste visual, fonte, trilha de áudio e formato (9:16, 1:1, 16:9) e salve o vídeo final pronto para postar."
             }
 
             // Workflow modes
@@ -633,10 +651,54 @@ impl HelpTopic {
                 "Qualidade do vídeo (menor = melhor qualidade e arquivo maior). 18 = excelente, 23 = leve para WhatsApp."
             }
             Self::ExportAudio => {
-                "Mantém o som original do vídeo no arquivo final (desligue só se quiser exportar sem áudio)."
+                "Escolhe qual trilha de áudio entra no vídeo final: Dublado PT-BR (da Etapa 4), Áudio Original ou Sem áudio."
             }
             Self::ExportCta => {
                 "Escolhe onde salvar e gera o vídeo final pronto para compartilhar."
+            }
+
+            // Scene 4: Expressive PT-BR Dubbing (Optional)
+            Self::NextToDubbing => {
+                "Avança para a Etapa 4 (Dublagem IA opcional em PT-BR). Se quiser só legendas, basta clicar em Pular lá."
+            }
+            Self::DubTtsPreset(TtsPreset::Qwen3Tts17B) => {
+                "Qwen3-TTS 1.7B (Recomendado): ótimo PT-BR e clonagem fiel do falante original usando apenas ~1,5 GB."
+            }
+            Self::DubTtsPreset(TtsPreset::Zonos3Mini) => {
+                "ZONOS3-Mini: síntese rápida (~2,0 GB) com ajuste fino de velocidade e intensidade (volume) conforme a emoção."
+            }
+            Self::DubTtsPreset(TtsPreset::FishS2Pro) => {
+                "Fish Audio S2 Pro: máxima expressividade (~6,3 GB), entende tags de atuação como [risada], [sussurro], [raiva] e [suspiro]."
+            }
+            Self::DubLocalGguf => {
+                "Abre um modelo TTS .gguf já baixado no seu disco (detecta automaticamente o mmproj na mesma pasta)."
+            }
+            Self::DubKittenEmotions => {
+                "Analisa o áudio original com Kitten-ASR ONNX para captar emoções, sussurros, risadas e ênfases só para dirigir a dublagem (nunca suja as legendas)."
+            }
+            Self::DubPreserveBg => {
+                "Mantém música de fundo e efeitos sonoros do vídeo original com redução automática (auto-ducking) quando a voz dublada entra."
+            }
+            Self::DubBgVolume => {
+                "Controla o volume da música/fundo por baixo da dublagem PT-BR (35% costuma ser o ponto ideal)."
+            }
+            Self::DubVoiceMode => {
+                "Clona automaticamente a voz do falante original do vídeo, ou usa um arquivo WAV/MP3 seu como referência de timbre."
+            }
+            Self::DubGenerateCta => {
+                "Extrai emoções (Kitten-ASR), sintetiza cada fala em PT-BR na GPU Vulkan e libera 100% da VRAM ao terminar."
+            }
+            Self::DubAuditionBlock => {
+                "Ouve apenas esta fala dublada isoladamente para checar entonação, ritmo e pronúncia."
+            }
+            Self::DubRegenBlock => {
+                "Regera somente esta fala (ótimo após ajustar pontuação ou reescrever uma palavra no roteiro falado)."
+            }
+            Self::DubScriptEdit => {
+                "Edita o texto falado desta dublagem sem alterar o que aparece escrito na legenda do vídeo."
+            }
+            Self::DubAudioAbSwitch => {
+                "Alterna ao vivo entre o Áudio Original e a trilha Dublado PT-BR no mesmo instante do vídeo para comparar."
             }
         }
     }
@@ -959,6 +1021,132 @@ impl HelpTopic {
                 },
             },
 
+            // Scene 4: Expressive PT-BR Dubbing help cards
+            Self::DubTtsPreset(preset) => {
+                let (title, summary, vram, size, speed_pct, quality_pct, takeaway) = match preset {
+                    TtsPreset::Qwen3Tts17B => (
+                        "Qwen3-TTS 1.7B — Equilíbrio & Clonagem PT-BR",
+                        "Modelo oficial ggml-org leve (~1,5 GB com vocoder) com ótimo sotaque brasileiro e clonagem zero-shot fiel ao falante original.",
+                        "~2.5 GB",
+                        "1.48 GB",
+                        0.82,
+                        0.88,
+                        "Melhor escolha padrão para GPUs de 4 GB–8 GB.",
+                    ),
+                    TtsPreset::Zonos3Mini => (
+                        "ZONOS3-Mini — Controle de Velocidade & Dinâmica",
+                        "Arquitetura MoE rápida (~2,0 GB) que aceita comandos nativos de velocidade e loudness (LUFS) conforme a emoção detectada.",
+                        "~3.0 GB",
+                        "2.00 GB",
+                        0.90,
+                        0.82,
+                        "Ideal quando há muitas falas rápidas ou variação de sussurro/grito.",
+                    ),
+                    TtsPreset::FishS2Pro => (
+                        "Fish Audio S2 Pro — Máxima Expressividade Teatral",
+                        "Modelo topo de linha (~6,3 GB, 44.1 kHz) que interpreta tags inline como [laughing], [whisper], [angry] e [sigh] extraídas pelo Kitten-ASR.",
+                        "~7.5 GB",
+                        "6.34 GB",
+                        0.55,
+                        0.98,
+                        "Recomendado para GPUs com 8 GB+ de VRAM buscando dublagem cinematográfica.",
+                    ),
+                };
+                HelpCard {
+                    category: "MOTOR DE VOZ (TTS VULKAN)",
+                    title,
+                    summary,
+                    do_points: &[
+                        "Roda via llama-server Vulkan efêmero — fecha automaticamente e devolve 100% da VRAM.",
+                        "Baixa uma única vez para ~/.local/share/clip-auto-translate/models/tts.",
+                    ],
+                    avoid_points: &[
+                        "Evite Fish S2 Pro em GPUs abaixo de 8 GB (use Qwen3-TTS 1.7B ou ZONOS3-Mini).",
+                    ],
+                    takeaway,
+                    diagram: HelpDiagram::ModelMeters {
+                        vram,
+                        size,
+                        speed_pct,
+                        quality_pct,
+                        vision: false,
+                    },
+                }
+            }
+            Self::DubKittenEmotions => HelpCard {
+                category: "DIREÇÃO EMOCIONAL (KITTEN-ASR)",
+                title: "Extração de Emoções do Áudio Original",
+                summary: "Usa o Kitten-ASR Enhanced ONNX (reaproveitando sua instalação local se existir) para detectar emoções, sussurros, risadas, suspiros e ênfases em cada fala.",
+                do_points: &[
+                    "Evita dublagens robóticas e monótonas preservando a intenção do locutor original.",
+                    "As anotações ficam isoladas na dublagem — NUNCA aparecem escritas na legenda .ASS/.SRT.",
+                ],
+                avoid_points: &[
+                    "Em vídeos sem fala humana (só música + texto na tela), você pode desligar para pular direto ao TTS.",
+                ],
+                takeaway: "Reuso zero-copy do modelo local (~1.2 GB) quando já instalado no sistema.",
+                diagram: HelpDiagram::ImpactCompare {
+                    bad_label: "Dublagem sem direção",
+                    bad_desc: "Voz plana lendo texto seco sem emoção",
+                    good_label: "Com Kitten-ASR",
+                    good_desc: "Badges [Empolgado]/[Sussurro] dirigem o TTS",
+                },
+            },
+            Self::DubPreserveBg | Self::DubBgVolume => HelpCard {
+                category: "MIXAGEM & AUTO-DUCKING",
+                title: "Preservar Música & Efeitos de Fundo",
+                summary: "Atenua a banda vocal original para manter batida, trilha e SFX vivos por baixo da dublagem PT-BR, reduzindo o fundo automaticamente (sidechain) quando a voz entra.",
+                do_points: &[
+                    "30%–40% de volume de fundo mantém o clima original do clipe sem brigar com a voz.",
+                    "Tudo é mixado localmente via FFmpeg em 44.1 kHz estéreo.",
+                ],
+                avoid_points: &[
+                    "Se o vídeo original tiver apenas uma pessoa falando sem música, você pode desligar para voz 100% seca.",
+                ],
+                takeaway: "Auto-ducking garante clareza de rádio/estúdio automaticamente.",
+                diagram: HelpDiagram::ImpactCompare {
+                    bad_label: "Substituir áudio seco",
+                    bad_desc: "Silêncio estranho entre falas, perde a música",
+                    good_label: "Fundo + Auto-ducking",
+                    good_desc: "Música respira nas pausas e abaixa na fala",
+                },
+            },
+            Self::DubVoiceMode | Self::DubLocalGguf => HelpCard {
+                category: "TIMBRE & MODELO LOCAL",
+                title: "Clonagem Zero-Shot ou Amostra Personalizada",
+                summary: "No modo padrão, o app escolhe automaticamente o trecho mais limpo (3–8s) da voz do clipe para clonar o timbre em português. Ou selecione qualquer WAV/MP3 seu.",
+                do_points: &[
+                    "Clonar Voz Original funciona muito bem em vlogs, tutoriais e memes narrados.",
+                    "Você também pode apontar um arquivo .gguf de TTS já existente no seu computador.",
+                ],
+                avoid_points: &[
+                    "Amostras com muita música alta podem deixar o timbre menos limpo; use um trecho curto e claro.",
+                ],
+                takeaway: "A referência de voz é enviada localmente ao llama-server e apagada ao fechar a sessão.",
+                diagram: HelpDiagram::IngestFlow {
+                    focus: "Amostra 3–8s → Clonagem PT-BR",
+                },
+            },
+            Self::DubGenerateCta
+            | Self::DubAuditionBlock
+            | Self::DubRegenBlock
+            | Self::DubScriptEdit
+            | Self::DubAudioAbSwitch
+            | Self::NextToDubbing => HelpCard {
+                category: "FLUXO DE DUBLAGEM PT-BR",
+                title: "Gerar, Comparar A/B e Ajustar Fala por Fala",
+                summary: "Gere todas as falas em 1 clique com ajuste isócrono suave (atempo) para caber no tempo exato da cena. Depois ouça cada bloco (▶), edite pontuação e regere só o que quiser (↻).",
+                do_points: &[
+                    "Use 'Áudio Original | Dublado PT-BR' sobre o vídeo para comparar em tempo real.",
+                    "Editar o roteiro falado na Etapa 4 NÃO altera a legenda visual da Etapa 3/5.",
+                ],
+                avoid_points: &[
+                    "Não precisa esperar regerar o vídeo inteiro para corrigir uma única palavra — use ↻ no bloco.",
+                ],
+                takeaway: "Etapa 100% opcional: clique em 'Pular para Estúdio' se quiser exportar só legendado.",
+                diagram: HelpDiagram::WorkflowSteps { active_step: 4 },
+            },
+
             // Export CRF / Format / Encoder
             Self::ExportCrf | Self::ExportFormat(_) | Self::VideoEncoder(_) | Self::ExportCta => HelpCard {
                 category: "EXPORTAÇÃO FINAL",
@@ -1017,9 +1205,21 @@ impl HelpTopic {
                         ][..],
                         "A VRAM é 100% liberada assim que a tradução termina.",
                     ),
+                    AppScene::DubbingAi => (
+                        "Etapa 4 — Dublagem Expressiva PT-BR (Opcional)",
+                        "Combina emoções extraídas do áudio original (Kitten-ASR) com síntese neural Vulkan (Qwen3-TTS / ZONOS3 / Fish S2) e clonagem de voz.",
+                        &[
+                            "As tags de emoção ([raiva], [sussurro], [risada]) dirigem apenas a voz — suas legendas ficam 100% limpas.",
+                            "Use o seletor Original | Dublado PT-BR acima do vídeo para comparar antes de exportar.",
+                        ][..],
+                        &[
+                            "Quer entregar só vídeo legendado? Clique em 'Pular para Estúdio' sem nenhum bloqueio.",
+                        ][..],
+                        "Cada motor (Kitten-ASR e llama-server /tts) roda em sequência e libera 100% da VRAM.",
+                    ),
                     AppScene::StudioExport => (
-                        "Etapa 4 — Estúdio Visual & Export",
-                        "Refina fonte, cores, formato (9:16/1:1/16:9), posição individual dos blocos e gera o MP4 final.",
+                        "Etapa 5 — Estúdio Visual & Export",
+                        "Refina fonte, cores, formato (9:16/1:1/16:9), trilha de áudio (Dublado ou Original) e gera o MP4 final.",
                         &[
                             "Arraste qualquer legenda direto no vídeo para ajustar a posição só daquele bloco.",
                             "Ligue 'Preview 1:1 libass' para conferir a nitidez exata antes de exportar.",
@@ -1027,7 +1227,7 @@ impl HelpTopic {
                         &[
                             "Evite texto sobre as faixas vermelhas do Safe-Zone (botões e legenda do TikTok/Reels).",
                         ][..],
-                        "Padrão seguro para postar: MP4 H.264 · CRF 19 · Áudio ligado.",
+                        "Padrão seguro para postar: MP4 H.264 · CRF 19 · trilha Dublado PT-BR ou Original.",
                     ),
                 };
                 HelpCard {
@@ -1816,9 +2016,10 @@ fn render_help_diagram(diagram: HelpDiagram) -> gpui::Div {
             .children(
                 [
                     (1u8, "1. Baixar"),
-                    (2, "2. Detectar & Limpar"),
-                    (3, "3. Traduzir IA"),
-                    (4, "4. Polir & Salvar"),
+                    (2, "2. Detectar"),
+                    (3, "3. Traduzir"),
+                    (4, "4. Dublar (Opc.)"),
+                    (5, "5. Estúdio"),
                 ]
                 .into_iter()
                 .map(|(n, lbl)| {

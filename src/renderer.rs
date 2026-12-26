@@ -1,4 +1,4 @@
-use crate::ass::{progressive_visible_cutoff_bytes, wrap_text_balanced};
+use crate::ass::{fit_font_and_wrap, progressive_visible_cutoff_bytes};
 use crate::model::{
     AspectPreset, CleanMethod, EditorialProfile, PositionMode, ReframeConfig, RgbaColor, RoiBox,
     RoiKind, StyleConfig, SubtitleEvent, TextAlign,
@@ -252,7 +252,11 @@ pub fn composite_preview_bgra(
         let active_events: Vec<&SubtitleEvent> = opts
             .events
             .iter()
-            .filter(|e| e.enabled && opts.timestamp_ms >= e.start_ms && opts.timestamp_ms <= e.end_ms)
+            .filter(|e| {
+                e.enabled
+                    && opts.timestamp_ms >= e.start_ms
+                    && (opts.timestamp_ms < e.end_ms || e.start_ms == e.end_ms)
+            })
             .collect();
 
         let global_backdrop =
@@ -293,7 +297,7 @@ pub fn composite_preview_bgra(
                     }
                 }
             };
-            let text = wrap_text_balanced(text_raw, wrap_src_w, eff_fs);
+            let (text, eff_fs) = fit_font_and_wrap(text_raw, wrap_src_w, eff_fs);
             let visible_cutoff = if ev.reveal_steps.len() >= 2 {
                 progressive_visible_cutoff_bytes(&text, &ev.reveal_steps, opts.timestamp_ms)
             } else {
@@ -464,7 +468,10 @@ pub fn composite_preview_bgra(
             .events
             .iter()
             .enumerate()
-            .filter(|(_, e)| opts.timestamp_ms >= e.start_ms && opts.timestamp_ms <= e.end_ms)
+            .filter(|(_, e)| {
+                opts.timestamp_ms >= e.start_ms
+                    && (opts.timestamp_ms < e.end_ms || e.start_ms == e.end_ms)
+            })
         {
             if let Some([x0, y0, x1, y1]) = ev.bbox_px {
                 let off_x = if opts.show_subtitles_overlay {

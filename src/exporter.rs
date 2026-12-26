@@ -1,7 +1,7 @@
 use crate::ass::{escape_ffmpeg_filter_path, save_ass_file};
 use crate::model::{
-    AspectPreset, CleanMethod, ExportConfig, ExportFormat, FillMode, ReframeConfig, StyleConfig,
-    SubtitleEvent, VideoEncoderChoice, VideoInfo,
+    AspectPreset, CleanMethod, ExportAudioTrack, ExportConfig, ExportFormat, FillMode,
+    ReframeConfig, StyleConfig, SubtitleEvent, VideoEncoderChoice, VideoInfo,
 };
 use crate::subtitles::save_srt_file;
 use anyhow::{anyhow, Context, Result};
@@ -94,6 +94,7 @@ pub fn export_project(
     reframe: &ReframeConfig,
     clean_method: CleanMethod,
     export_cfg: &ExportConfig,
+    dubbed_audio: Option<&Path>,
     mut on_progress: Option<&mut dyn FnMut(f32, &str)>,
     cancelled: Option<Arc<AtomicBool>>,
 ) -> Result<PathBuf> {
@@ -134,9 +135,30 @@ pub fn export_project(
         .arg(input_video);
 
     let is_soft_sub = export_cfg.format == ExportFormat::SoftSubMkv;
-    if is_soft_sub {
+    let mut next_input_idx = 1usize;
+    let sub_input_idx = if is_soft_sub {
         cmd.arg("-i").arg(&ass_temp);
-    }
+        let idx = next_input_idx;
+        next_input_idx += 1;
+        Some(idx)
+    } else {
+        None
+    };
+
+    let use_dub_audio = export_cfg.include_audio
+        && export_cfg.audio_track == ExportAudioTrack::DubbedPtBr
+        && dubbed_audio.is_some_and(|p| p.is_file());
+    let dub_input_idx = if use_dub_audio {
+        cmd.arg("-i").arg(dubbed_audio.unwrap());
+        let idx = next_input_idx;
+        Some(idx)
+    } else {
+        None
+    };
+
+    let want_audio = export_cfg.include_audio
+        && export_cfg.audio_track != ExportAudioTrack::Mute
+        && (use_dub_audio || info.has_audio);
 
     let (is_complex, filter_opt) = build_video_filter(
         info.width,
@@ -148,30 +170,25 @@ pub fn export_project(
     if let Some(ref f) = filter_opt {
         if is_complex {
             cmd.args(["-filter_complex", f, "-map", "[vout]"]);
-            if export_cfg.include_audio && info.has_audio {
-                cmd.args(["-map", "0:a?"]);
-            }
-            if is_soft_sub {
-                cmd.args(["-map", "1:0"]);
-            }
         } else {
             cmd.args(["-vf", f, "-map", "0:v:0"]);
-            if export_cfg.include_audio && info.has_audio {
-                cmd.args(["-map", "0:a?"]);
-            }
-            if is_soft_sub {
-                cmd.args(["-map", "1:0"]);
-            }
         }
-    } else if is_soft_sub {
+    } else {
         cmd.args(["-map", "0:v:0"]);
-        if export_cfg.include_audio && info.has_audio {
-            cmd.args(["-map", "0:a?"]);
-        }
-        cmd.args(["-map", "1:0"]);
     }
 
-    if !export_cfg.include_audio {
+    if want_audio {
+        if let Some(didx) = dub_input_idx {
+            cmd.args(["-map", &format!("{}:a:0", didx)]);
+        } else if info.has_audio {
+            cmd.args(["-map", "0:a?"]);
+        }
+    }
+    if let Some(sidx) = sub_input_idx {
+        cmd.args(["-map", &format!("{}:0", sidx)]);
+    }
+
+    if !want_audio {
         cmd.arg("-an");
     }
 
@@ -189,7 +206,7 @@ pub fn export_project(
                     cmd.args(["-c:v", "h264_vaapi", "-qp", &crf]);
                 }
             }
-            if export_cfg.include_audio && info.has_audio {
+            if want_audio {
                 cmd.args(["-c:a", "aac", "-b:a", "192k"]);
             }
             if is_soft_sub {
@@ -200,14 +217,14 @@ pub fn export_project(
         }
         ExportFormat::Mp4H265 => {
             cmd.args(["-c:v", "libx265", "-preset", "medium", "-crf", &crf, "-pix_fmt", "yuv420p"]);
-            if export_cfg.include_audio && info.has_audio {
+            if want_audio {
                 cmd.args(["-c:a", "aac", "-b:a", "192k"]);
             }
             cmd.args(["-movflags", "+faststart"]);
         }
         ExportFormat::WebmVp9 => {
             cmd.args(["-c:v", "libvpx-vp9", "-crf", &crf, "-b:v", "0", "-pix_fmt", "yuv420p"]);
-            if export_cfg.include_audio && info.has_audio {
+            if want_audio {
                 cmd.args(["-c:a", "libopus", "-b:a", "128k"]);
             }
         }

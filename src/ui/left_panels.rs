@@ -1,4 +1,6 @@
-use crate::model::{ExportFormat, SubtitleEvent, TextAlign, VideoEncoderChoice};
+use crate::model::{
+    ExportAudioTrack, ExportFormat, SubtitleEvent, TextAlign, VideoEncoderChoice,
+};
 use crate::subtitles::format_ui_time;
 use crate::ui::help::HelpTopic;
 use crate::ui::state::{ActiveJobKind, EditField, StudioApp};
@@ -78,6 +80,8 @@ pub fn render_subtitles_panel(app: &StudioApp, cx: &mut Context<StudioApp>) -> i
                             pixel_instability: 0.0,
                             filter_reason: None,
                             reveal_steps: Vec::new(),
+                            dub_script: String::new(),
+                            dub_emotion: None,
                         });
                         this.selected_event_idx = this.ocr_events.len() - 1;
                         this.bump_ass_preview();
@@ -446,17 +450,44 @@ pub fn render_export_panel(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
                         )),
                 ),
         )
-        .child(toggle_row(
-            "toggle-exp-audio",
-            "Incluir trilha de áudio original",
-            app.export_cfg.include_audio,
-            HelpTopic::ExportAudio,
-            |this, _, _, cx| {
-                this.export_cfg.include_audio = !this.export_cfg.include_audio;
-                cx.notify();
-            },
-            cx,
-        ))
+        .child(section_heading("TRILHA DE ÁUDIO NA EXPORTAÇÃO"))
+        .child(
+            div()
+                .p_1()
+                .rounded_md()
+                .bg(rgb(TRACK_BG))
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(ExportAudioTrack::ALL.iter().map(|&track| {
+                    let dub_ready = app.dubbed_mix_wav.is_some();
+                    let label = if track == ExportAudioTrack::DubbedPtBr && !dub_ready {
+                        "Dublado (gere na Etapa 4)"
+                    } else {
+                        track.label()
+                    };
+                    segment_item(
+                        ("exp-audio-track", track as usize),
+                        label,
+                        app.export_cfg.audio_track == track,
+                        HelpTopic::ExportAudio,
+                        move |this, _, _, cx| {
+                            if track == ExportAudioTrack::DubbedPtBr && this.dubbed_mix_wav.is_none()
+                            {
+                                this.status_msg =
+                                    "Gere a dublagem na Etapa 4 primeiro para exportar com áudio PT-BR."
+                                        .into();
+                                cx.notify();
+                                return;
+                            }
+                            this.export_cfg.audio_track = track;
+                            this.export_cfg.include_audio = track != ExportAudioTrack::Mute;
+                            cx.notify();
+                        },
+                        cx,
+                    )
+                })),
+        )
         .child(readonly_badge(
             format!("Resolução final: {} × {}", out_w, out_h),
             TEXT_SECONDARY,

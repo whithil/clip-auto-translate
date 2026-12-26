@@ -329,6 +329,27 @@ pub fn wrap_text_for_width(text: &str, max_width_px: f32, font_size: f32) -> Str
     wrap_text_balanced(text, max_width_px, font_size)
 }
 
+/// Wrap text balanced and gently scale font down when an explicit multi-line title
+/// (e.g. `"Jovens de 19 anos em\n2005"`) would otherwise explode from 2 lines into 3 lines
+/// and collide with captions below.
+pub fn fit_font_and_wrap(raw_display: &str, wrap_target_w: f32, eff_fs: f32) -> (String, f32) {
+    let wrapped = wrap_text_balanced(raw_display, wrap_target_w, eff_fs);
+    let orig_lines = raw_display.lines().count();
+    if orig_lines >= 2 && wrapped.lines().count() > orig_lines {
+        let longest_est_w = raw_display
+            .lines()
+            .map(|l| l.trim().chars().count() as f32 * eff_fs * 0.56)
+            .fold(0.0f32, f32::max);
+        if longest_est_w > wrap_target_w && longest_est_w <= wrap_target_w * 1.40 {
+            let scale = (wrap_target_w / longest_est_w * 0.94).clamp(0.74, 1.0);
+            let fitted_fs = (eff_fs * scale).max(20.0);
+            let rewrapped = wrap_text_balanced(raw_display, wrap_target_w, fitted_fs);
+            return (rewrapped, fitted_fs);
+        }
+    }
+    (wrapped, eff_fs)
+}
+
 /// Generate a complete `.ass` script string ready for both `libass` 1:1 preview and `ffmpeg` burn-in/muxing.
 pub fn generate_ass_script(
     events: &[SubtitleEvent],
@@ -433,8 +454,7 @@ pub fn generate_ass_script(
             .bbox_px
             .map(|b| map_bbox_to_output(b, src_w, src_h, out_w, out_h, reframe));
 
-        let eff_fs = style.effective_font_size(ev, out_w, out_h);
-        let ass_ev_fs = (eff_fs * ass_fs_mult).clamp(18.0, 360.0);
+        let raw_eff_fs = style.effective_font_size(ev, out_w, out_h);
         // Under ShortFormMobile, let PT-BR breathe up to mobile safe width (~82%) before shrinking
         // or cramping into 3 narrow lines; on landscape clips, allow wider original tweet/card boxes.
         let wrap_target_w = match style.editorial_profile {
@@ -459,7 +479,8 @@ pub fn generate_ass_script(
                 }
             }
         };
-        let wrapped = wrap_text_balanced(raw_display, wrap_target_w, eff_fs);
+        let (wrapped, eff_fs) = fit_font_and_wrap(raw_display, wrap_target_w, raw_eff_fs);
+        let ass_ev_fs = (eff_fs * ass_fs_mult).clamp(18.0, 360.0);
         let start = format_ass_time(ev.start_ms);
         let end = format_ass_time(ev_end_ms);
 
@@ -711,6 +732,8 @@ mod tests {
             pixel_instability: 0.0,
             filter_reason: None,
             reveal_steps: Vec::new(),
+            dub_script: String::new(),
+            dub_emotion: None,
         }];
         let ass = generate_ass_script(
             &events,
@@ -764,6 +787,8 @@ mod tests {
                 pixel_instability: 0.0,
                 filter_reason: None,
                 reveal_steps: Vec::new(),
+                dub_script: String::new(),
+                dub_emotion: None,
             },
             SubtitleEvent {
                 id: 2,
@@ -790,6 +815,8 @@ mod tests {
                 pixel_instability: 0.0,
                 filter_reason: None,
                 reveal_steps: Vec::new(),
+                dub_script: String::new(),
+                dub_emotion: None,
             },
         ];
         let ass = generate_ass_script(
@@ -829,6 +856,11 @@ mod tests {
         // Must preserve explicit LLM line breaks when each line fits
         let explicit = wrap_text_balanced("Aos 19 anos em\n2025", 360.0, 34.0);
         assert_eq!(explicit, "Aos 19 anos em\n2025");
+
+        // Explicit 2-line title slightly over width at 38px must gently scale font instead of exploding to 3 lines
+        let (fitted_txt, fitted_fs) = fit_font_and_wrap("Jovens de 19 anos em\n2005", 393.6, 38.0);
+        assert_eq!(fitted_txt.lines().count(), 2, "Expected 2 lines, got: {}", fitted_txt);
+        assert!(fitted_fs < 38.0 && fitted_fs >= 28.0);
     }
 
     #[test]
@@ -860,6 +892,8 @@ mod tests {
             pixel_instability: 0.0,
             filter_reason: None,
             reveal_steps: Vec::new(),
+            dub_script: String::new(),
+            dub_emotion: None,
         };
         let eff = style.effective_font_size(&tiny_ev, 480, 854);
         assert!(eff >= 27.0, "Mobile readability floor expected >= 27px, got {}", eff);
@@ -903,6 +937,8 @@ mod tests {
             pixel_instability: 0.0,
             filter_reason: None,
             reveal_steps: Vec::new(),
+            dub_script: String::new(),
+            dub_emotion: None,
         };
         style.text_align = TextAlign::Center;
         let ass = generate_ass_script(
@@ -954,6 +990,8 @@ mod tests {
                 RevealStep { start_ms: 4133, progress: 0.50, bbox_px: Some([90, 528, 900, 604]) },
                 RevealStep { start_ms: 8233, progress: 1.0, bbox_px: Some([90, 528, 1816, 733]) },
             ],
+            dub_script: String::new(),
+            dub_emotion: None,
         };
         let ass = generate_ass_script(
             &[ev],

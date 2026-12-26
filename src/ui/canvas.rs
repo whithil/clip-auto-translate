@@ -41,7 +41,11 @@ pub fn render_canvas_stage(
     let active_sub_text = app
         .ocr_events
         .iter()
-        .filter(|e| e.enabled && app.current_time_ms >= e.start_ms && app.current_time_ms <= e.end_ms)
+        .filter(|e| {
+            e.enabled
+                && app.current_time_ms >= e.start_ms
+                && (app.current_time_ms < e.end_ms || e.start_ms == e.end_ms)
+        })
         .map(|e| e.display_text().replace('\n', " · "))
         .collect::<Vec<_>>()
         .join("  |  ");
@@ -210,6 +214,39 @@ pub fn render_canvas_stage(
                                     }),
                             )
                         })
+                        .when(app.dubbed_mix_wav.is_some() && has_video, |d| {
+                            d.child(
+                                div()
+                                    .p_1()
+                                    .rounded_md()
+                                    .bg(rgb(TRACK_BG))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(segment_item(
+                                        "ab-audio-orig",
+                                        "Áudio Original",
+                                        !app.preview_dubbed_audio,
+                                        HelpTopic::DubAudioAbSwitch,
+                                        |this, _, _, cx| {
+                                            this.set_preview_dubbed_audio(false);
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .child(segment_item(
+                                        "ab-audio-dub",
+                                        "Dublado PT-BR",
+                                        app.preview_dubbed_audio,
+                                        HelpTopic::DubAudioAbSwitch,
+                                        |this, _, _, cx| {
+                                            this.set_preview_dubbed_audio(true);
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                        })
                         .when(app.current_scene == AppScene::DetectClean && has_video, |d| {
                             d.child(wizard_next_button(
                                 "stage-next-translate",
@@ -222,6 +259,26 @@ pub fn render_canvas_stage(
                                 HelpTopic::NextToTranslate,
                                 |this, _, _, cx| {
                                     this.request_scene_transition(AppScene::TranslateAi);
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                        })
+                        .when(app.current_scene == AppScene::DubbingAi && has_video, |d| {
+                            let has_dub = app.dubbed_mix_wav.is_some();
+                            d.child(wizard_next_button(
+                                "stage-next-studio",
+                                if app.is_busy() {
+                                    app.active_job_short_label()
+                                } else if has_dub {
+                                    "Avançar para Estúdio"
+                                } else {
+                                    "Pular para Estúdio"
+                                },
+                                app.any_job_progress(),
+                                HelpTopic::NextToStudio,
+                                |this, _, _, cx| {
+                                    this.request_scene_transition(AppScene::StudioExport);
                                     cx.notify();
                                 },
                                 cx,

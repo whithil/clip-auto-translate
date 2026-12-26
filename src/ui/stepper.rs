@@ -14,6 +14,7 @@ pub fn render_top_stepper(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl 
         .ocr_events
         .iter()
         .any(|e| e.enabled && !e.translated_text.trim().is_empty());
+    let has_dub = app.dubbed_mix_wav.is_some();
 
     div()
         .w_full()
@@ -60,6 +61,7 @@ pub fn render_top_stepper(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl 
                         AppScene::Ingest => has_video,
                         AppScene::DetectClean => has_ocr || has_clean,
                         AppScene::TranslateAi => has_trans,
+                        AppScene::DubbingAi => has_dub,
                         AppScene::StudioExport => false,
                     };
 

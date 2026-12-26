@@ -8,7 +8,7 @@ use gpui::{div, prelude::*, px, rgb, Context, IntoElement};
 pub fn render_status_bar(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl IntoElement {
     let vram_color = match app.vram_state {
         VramState::Idle => SUCCESS,
-        VramState::VsrOnnx | VramState::LlmVulkan => HINT_YELLOW,
+        VramState::VsrOnnx | VramState::LlmVulkan | VramState::TtsVulkan => HINT_YELLOW,
         VramState::FfmpegExport => ACCENT,
     };
 

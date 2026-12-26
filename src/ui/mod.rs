@@ -3,6 +3,7 @@ pub mod help;
 pub mod left_panels;
 pub mod right_panels;
 pub mod scene_detect;
+pub mod scene_dubbing;
 pub mod scene_ingest;
 pub mod scene_studio;
 pub mod scene_translate;
@@ -21,6 +22,7 @@ use gpui::{
 use gpui_platform::application;
 use help::{render_help_modal, HelpTopic};
 use scene_detect::render_scene_detect;
+use scene_dubbing::render_scene_dubbing;
 use scene_ingest::render_scene_ingest;
 use scene_studio::render_scene_studio;
 use scene_translate::render_scene_translate;
@@ -36,6 +38,7 @@ impl Render for StudioApp {
             AppScene::Ingest => render_scene_ingest(self, cx).into_any_element(),
             AppScene::DetectClean => render_scene_detect(self, cx).into_any_element(),
             AppScene::TranslateAi => render_scene_translate(self, cx).into_any_element(),
+            AppScene::DubbingAi => render_scene_dubbing(self, cx).into_any_element(),
             AppScene::StudioExport => render_scene_studio(self, cx).into_any_element(),
         };
 

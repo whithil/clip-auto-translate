@@ -78,6 +78,21 @@ impl AudioPlayer {
         self.playing
     }
 
+    /// Play a standalone WAV file (e.g. single dubbed block audition) immediately without altering `audio_path`.
+    pub fn play_oneshot_wav(&mut self, path: &Path) {
+        self.stop();
+        let Some(ref player) = self.player else {
+            return;
+        };
+        player.clear();
+        if let Ok(file) = File::open(path) {
+            if let Ok(dec) = Decoder::try_from(BufReader::new(file)) {
+                player.append(dec);
+                player.play();
+            }
+        }
+    }
+
     pub fn play_from(&mut self, sec: f64) {
         let sec = sec.max(0.0);
         self.base_sec = sec;

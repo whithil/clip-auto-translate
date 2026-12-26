@@ -1718,6 +1718,8 @@ mod tests {
             pixel_instability: 0.0,
             filter_reason: None,
             reveal_steps: Vec::new(),
+            dub_script: String::new(),
+            dub_emotion: None,
         };
         let mut events = vec![
             mk(5, "I DO NOT WANT TO"),
