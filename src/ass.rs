@@ -734,6 +734,7 @@ mod tests {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         }];
         let ass = generate_ass_script(
             &events,
@@ -789,6 +790,7 @@ mod tests {
                 reveal_steps: Vec::new(),
                 dub_script: String::new(),
                 dub_emotion: None,
+                dub_enabled: true,
             },
             SubtitleEvent {
                 id: 2,
@@ -817,6 +819,7 @@ mod tests {
                 reveal_steps: Vec::new(),
                 dub_script: String::new(),
                 dub_emotion: None,
+                dub_enabled: true,
             },
         ];
         let ass = generate_ass_script(
@@ -894,6 +897,7 @@ mod tests {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         };
         let eff = style.effective_font_size(&tiny_ev, 480, 854);
         assert!(eff >= 27.0, "Mobile readability floor expected >= 27px, got {}", eff);
@@ -939,6 +943,7 @@ mod tests {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         };
         style.text_align = TextAlign::Center;
         let ass = generate_ass_script(
@@ -992,6 +997,7 @@ mod tests {
             ],
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         };
         let ass = generate_ass_script(
             &[ev],

@@ -1649,6 +1649,7 @@ fn consolidate_ocr_timeline(
                 reveal_steps,
                 dub_script: String::new(),
                 dub_emotion: None,
+                dub_enabled: true,
             }
         })
         .collect::<Vec<_>>();
@@ -2823,6 +2824,7 @@ mod tests {
                 reveal_steps: Vec::new(),
                 dub_script: String::new(),
                 dub_emotion: None,
+                dub_enabled: true,
             }
         };
 
@@ -3001,6 +3003,7 @@ mod tests {
                 reveal_steps: Vec::new(),
                 dub_script: String::new(),
                 dub_emotion: None,
+                dub_enabled: true,
             }
         };
         let mut evs = vec![
@@ -3087,6 +3090,7 @@ mod tests {
                 reveal_steps: Vec::new(),
                 dub_script: String::new(),
                 dub_emotion: None,
+                dub_enabled: true,
             }
         };
 

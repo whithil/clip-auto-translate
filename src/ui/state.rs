@@ -3,8 +3,10 @@ use crate::audio::{extract_audio_wav, AudioPlayer};
 use crate::control::{apply_control_command, poll_control_command, write_state_snapshot};
 use crate::dubbing::mixer::SpeakerReference;
 use crate::dubbing::tts_engine::TtsModelSelection;
+use crate::dubbing::waveform::{analyze_video_waveform, WaveformProfile};
 use crate::dubbing::{
-    regenerate_single_dub_block, run_dubbing_pipeline, DubbingConfig, DubbingOutcome,
+    auto_classify_dub_spoken_blocks, regenerate_single_dub_block, run_dubbing_pipeline,
+    DubbingConfig, DubbingOutcome,
 };
 use crate::exporter::export_project;
 use crate::ingest::{download_url, extract_keyframes, probe_video, HostToolsStatus};
@@ -219,6 +221,7 @@ pub struct StudioApp {
     pub dub_block_wavs: HashMap<usize, PathBuf>,
     pub dub_bg_bed_wav: Option<PathBuf>,
     pub dub_speaker_ref: Option<SpeakerReference>,
+    pub dub_waveform: Option<WaveformProfile>,
     pub preview_dubbed_audio: bool,
 
     // Style, ASS & Reframe & Export
@@ -353,6 +356,7 @@ impl StudioApp {
             dub_block_wavs: HashMap::new(),
             dub_bg_bed_wav: None,
             dub_speaker_ref: None,
+            dub_waveform: None,
             preview_dubbed_audio: false,
             style: StyleConfig::default(),
             reframe: ReframeConfig::default(),
@@ -607,8 +611,26 @@ impl StudioApp {
         if scene == AppScene::TranslateAi && self.keyframe_thumbs.is_empty() {
             self.load_keyframe_thumbs();
         }
+        if scene == AppScene::DubbingAi {
+            self.ensure_dub_waveform();
+        }
         self.preview_dirty = true;
         self.request_current_frame();
+    }
+
+    /// Lazily compute the vocal-band speech/pause WaveformProfile & auto-classify visual titles
+    /// when entering Scene 4 (`DubbingAi`).
+    pub fn ensure_dub_waveform(&mut self) {
+        let _ = auto_classify_dub_spoken_blocks(&mut self.ocr_events);
+        if self.dub_waveform.is_some() || !self.video_info.has_audio {
+            return;
+        }
+        if let Some(ref vp) = self.source_video {
+            let dub_dir = self.session_dir.join("dubbing");
+            if let Ok(prof) = analyze_video_waveform(vp, &dub_dir) {
+                self.dub_waveform = Some(prof);
+            }
+        }
     }
 
     /// Extract 3..5 proportional keyframes and decode them into BGRA thumbnails for Scene 3.
@@ -666,6 +688,7 @@ impl StudioApp {
                 self.dub_block_wavs.clear();
                 self.dub_bg_bed_wav = None;
                 self.dub_speaker_ref = None;
+                self.dub_waveform = None;
                 self.preview_dubbed_audio = false;
                 if info.has_audio {
                     let wav = self.session_dir.join("audio.wav");
@@ -917,6 +940,7 @@ impl StudioApp {
                     self.dub_block_wavs.clear();
                     self.dub_bg_bed_wav = None;
                     self.dub_speaker_ref = None;
+                    self.dub_waveform = None;
                     self.preview_dubbed_audio = false;
                     if let Some(wav) = wav_path {
                         self.original_wav = Some(wav.clone());
@@ -1019,6 +1043,9 @@ impl StudioApp {
                     self.dub_block_wavs = outcome.block_wavs;
                     self.dub_bg_bed_wav = outcome.bg_bed_wav;
                     self.dub_speaker_ref = outcome.speaker_ref;
+                    if outcome.waveform.is_some() {
+                        self.dub_waveform = outcome.waveform;
+                    }
                     self.export_cfg.audio_track = ExportAudioTrack::DubbedPtBr;
                     self.set_preview_dubbed_audio(true);
                     self.status_msg = format!(

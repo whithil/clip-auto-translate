@@ -79,6 +79,7 @@ pub enum HelpTopic {
     DubAuditionBlock,
     DubRegenBlock,
     DubScriptEdit,
+    DubToggleBlock,
     DubAudioAbSwitch,
 
     // Scene 5: Studio & Canvas
@@ -697,6 +698,9 @@ impl HelpTopic {
             Self::DubScriptEdit => {
                 "Edita o texto falado desta dublagem sem alterar o que aparece escrito na legenda do vídeo."
             }
+            Self::DubToggleBlock => {
+                "Liga ou desliga a voz dublada só para este bloco (títulos visuais como 'Jovens de 19 anos em 2005' são desmarcados automaticamente para não falar por cima da pessoa)."
+            }
             Self::DubAudioAbSwitch => {
                 "Alterna ao vivo entre o Áudio Original e a trilha Dublado PT-BR no mesmo instante do vídeo para comparar."
             }
@@ -1131,6 +1135,7 @@ impl HelpTopic {
             | Self::DubAuditionBlock
             | Self::DubRegenBlock
             | Self::DubScriptEdit
+            | Self::DubToggleBlock
             | Self::DubAudioAbSwitch
             | Self::NextToDubbing => HelpCard {
                 category: "FLUXO DE DUBLAGEM PT-BR",

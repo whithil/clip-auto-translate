@@ -9,7 +9,7 @@ use crate::ui::widgets::{
 };
 use crate::video::fit_preview_size;
 use gpui::{
-    div, img, prelude::*, px, rgb, Context, IntoElement, MouseButton, MouseDownEvent,
+    div, img, prelude::*, px, rgb, rgba, Context, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent,
 };
 use std::sync::Arc;
@@ -636,6 +636,112 @@ pub fn render_canvas_stage(
                 .flex()
                 .flex_col()
                 .gap_2p5()
+                // Scene 4: Color-coded Acoustic Speech/Pause Waveform Strip
+                .when(
+                    app.current_scene == AppScene::DubbingAi && app.dub_waveform.is_some(),
+                    |d| {
+                        let wf = app.dub_waveform.as_ref().unwrap();
+                        let wf_dur = wf.duration_ms.max(1) as f32;
+                        let island_palette: &[(u32, u32)] = &[
+                            (0x2F81F738, 0x4FA3FF), // studio blue
+                            (0x1EA89638, 0x3FD8C6), // teal
+                            (0xD2992238, 0xF5B942), // amber
+                            (0xA371F738, 0xC49BFF), // purple
+                            (0x3FB95038, 0x62E276), // emerald
+                        ];
+                        let islands = wf.islands.clone();
+                        let peaks = wf.peaks.clone();
+                        let island_cnt = islands.len();
+                        let pause_cnt = wf.pauses.len();
+                        d.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(TEXT_SECONDARY))
+                                                .child(format!(
+                                                    "WAVEFORM VOCAL · {} ZONAS DE FALA · {} PAUSAS",
+                                                    island_cnt, pause_cnt
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(rgb(TEXT_MUTED))
+                                                .child("Colorido = fala · Cinza = pausa dramática"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(46.0))
+                                        .rounded_md()
+                                        .bg(rgb(L0_CANVAS))
+                                        .border_1()
+                                        .border_color(rgb(BORDER_DIVIDER))
+                                        .overflow_hidden()
+                                        // Colored speech-island zone overlays
+                                        .children(islands.into_iter().enumerate().map(|(i, isl)| {
+                                            let left_f = (isl.start_ms as f32 / wf_dur).clamp(0.0, 1.0);
+                                            let w_f = ((isl.end_ms.saturating_sub(isl.start_ms)) as f32 / wf_dur)
+                                                .clamp(0.004, 1.0 - left_f);
+                                            let (fill_rgba, border_rgb) =
+                                                island_palette[i % island_palette.len()];
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(gpui::relative(left_f))
+                                                .w(gpui::relative(w_f))
+                                                .bg(rgba(fill_rgba))
+                                                .border_l_1()
+                                                .border_r_1()
+                                                .border_color(rgb(border_rgb))
+                                        }))
+                                        // Real amplitude waveform bars
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .px_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(1.0))
+                                                .children(peaks.into_iter().map(|amp| {
+                                                    let bar_h = (amp * 38.0).clamp(2.0, 38.0);
+                                                    div()
+                                                        .flex_1()
+                                                        .h(px(bar_h))
+                                                        .rounded_sm()
+                                                        .bg(rgba(0xE6F1FFAA))
+                                                })),
+                                        )
+                                        // Live playhead line
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(gpui::relative(time_frac))
+                                                .w(px(2.0))
+                                                .bg(rgb(CTA_TEXT)),
+                                        ),
+                                ),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .w_full()

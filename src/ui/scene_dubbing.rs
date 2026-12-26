@@ -33,8 +33,7 @@ pub fn render_scene_dubbing(app: &StudioApp, cx: &mut Context<StudioApp>) -> imp
         .enumerate()
         .filter(|(_, e)| e.enabled && !e.effective_dub_text().is_empty())
         .collect();
-
-    let has_enabled_events = !enabled_events.is_empty();
+    let has_enabled_events = enabled_events.iter().any(|(_, e)| e.dub_enabled);
 
     div()
         .flex_1()
@@ -306,6 +305,7 @@ pub fn render_scene_dubbing(app: &StudioApp, cx: &mut Context<StudioApp>) -> imp
                             let is_sel = app.selected_event_idx == idx;
                             let ev_id = ev.id;
                             let start_ms = ev.start_ms;
+                            let dub_on = ev.dub_enabled;
                             let has_wav = app.dub_block_wavs.contains_key(&ev_id);
                             let spoken_text = ev.effective_dub_text().to_string();
 
@@ -374,13 +374,56 @@ pub fn render_scene_dubbing(app: &StudioApp, cx: &mut Context<StudioApp>) -> imp
                                                     },
                                                 )),
                                         )
-                                        .when(has_wav, |d| {
-                                            d.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(secondary_button(
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(with_hover_hint(
+                                                    div()
+                                                        .id(("dub-toggle-speak", ev_id))
+                                                        .px_1p5()
+                                                        .py(px(2.0))
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .bg(rgb(if dub_on {
+                                                            SUCCESS_BG
+                                                        } else {
+                                                            L1_CHROME
+                                                        }))
+                                                        .border_1()
+                                                        .border_color(rgb(if dub_on {
+                                                            SUCCESS
+                                                        } else {
+                                                            BORDER_CONTROL
+                                                        }))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(if dub_on {
+                                                            SUCCESS
+                                                        } else {
+                                                            TEXT_MUTED
+                                                        }))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(e) =
+                                                                    this.ocr_events.get_mut(idx)
+                                                                {
+                                                                    e.dub_enabled = !e.dub_enabled;
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if dub_on {
+                                                            "✓ Falar"
+                                                        } else {
+                                                            "✕ Título"
+                                                        }),
+                                                    HelpTopic::DubToggleBlock,
+                                                    cx,
+                                                ))
+                                                .when(has_wav && dub_on, |d| {
+                                                    d.child(secondary_button(
                                                         ("dub-play", ev_id),
                                                         "▶",
                                                         HelpTopic::DubAuditionBlock,
@@ -400,9 +443,9 @@ pub fn render_scene_dubbing(app: &StudioApp, cx: &mut Context<StudioApp>) -> imp
                                                             cx.notify();
                                                         },
                                                         cx,
-                                                    )),
-                                            )
-                                        }),
+                                                    ))
+                                                }),
+                                        ),
                                 )
                                 // Spoken text (editable when selected!)
                                 .child(if is_sel {

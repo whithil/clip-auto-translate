@@ -82,6 +82,7 @@ pub fn render_subtitles_panel(app: &StudioApp, cx: &mut Context<StudioApp>) -> i
                             reveal_steps: Vec::new(),
                             dub_script: String::new(),
                             dub_emotion: None,
+                            dub_enabled: true,
                         });
                         this.selected_event_idx = this.ocr_events.len() - 1;
                         this.bump_ass_preview();

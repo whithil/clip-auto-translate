@@ -136,6 +136,7 @@ pub fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleEvent> {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         });
         id_counter += 1;
     }
@@ -200,6 +201,7 @@ pub fn parse_ass_events(content: &str) -> Vec<SubtitleEvent> {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         });
         id_counter += 1;
     }
@@ -333,6 +335,7 @@ mod tests {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         }];
         save_ocr_cache_yaml(&tmp, &info, &events).unwrap();
         let loaded = load_ocr_cache_yaml(&tmp).unwrap();

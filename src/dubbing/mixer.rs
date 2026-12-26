@@ -390,13 +390,17 @@ pub fn compute_isochronous_tempo(actual_sec: f64, target_slot_sec: f64) -> f64 {
     }
 }
 
-/// Trim leading/trailing silence from a raw TTS WAV and apply pitch-preserving `atempo` fit -> 44.1 kHz stereo WAV.
+/// Trim leading/trailing silence from a raw TTS WAV, apply elastic silence expansion when
+/// naturally shorter than a dramatic slot (keeping 1.0x vocal speed!), and apply gentle
+/// pitch-preserving `atempo` fit -> 44.1 kHz stereo WAV.
 pub fn trim_and_fit_block_wav(
     raw_wav: &Path,
     fitted_wav: &Path,
     target_slot_sec: f64,
+    internal_pauses_ms: &[u64],
 ) -> Result<f64> {
     let trimmed_tmp = fitted_wav.with_extension("trim.wav");
+    let elastic_tmp = fitted_wav.with_extension("elastic.wav");
     let trim_out = Command::new("ffmpeg")
         .args([
             "-y",
@@ -417,7 +421,7 @@ pub fn trim_and_fit_block_wav(
         .output()
         .context("Falha ao aparar silêncio do bloco TTS")?;
 
-    let src_for_fit = if trim_out.status.success()
+    let trimmed_src = if trim_out.status.success()
         && wav_duration_sec(&trimmed_tmp).unwrap_or(0.0) >= 0.15
     {
         trimmed_tmp.as_path()
@@ -425,7 +429,24 @@ pub fn trim_and_fit_block_wav(
         raw_wav
     };
 
-    let actual_dur = wav_duration_sec(src_for_fit).unwrap_or(target_slot_sec);
+    let mut actual_dur = wav_duration_sec(trimmed_src).unwrap_or(target_slot_sec);
+    let src_for_fit = if actual_dur < target_slot_sec * 0.90 && actual_dur >= 0.35 {
+        match super::waveform::stretch_wav_pauses_elastically(
+            trimmed_src,
+            &elastic_tmp,
+            target_slot_sec,
+            internal_pauses_ms,
+        ) {
+            Ok(stretched_dur) => {
+                actual_dur = stretched_dur;
+                elastic_tmp.as_path()
+            }
+            Err(_) => trimmed_src,
+        }
+    } else {
+        trimmed_src
+    };
+
     let tempo = compute_isochronous_tempo(actual_dur, target_slot_sec);
 
     let af = if (tempo - 1.0).abs() > 0.015 {
@@ -462,6 +483,7 @@ pub fn trim_and_fit_block_wav(
         .context("Falha ao ajustar timing (atempo) do bloco TTS")?;
 
     let _ = fs::remove_file(&trimmed_tmp);
+    let _ = fs::remove_file(&elastic_tmp);
 
     if !fit_out.status.success() {
         bail!(

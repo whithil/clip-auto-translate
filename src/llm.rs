@@ -1720,6 +1720,7 @@ mod tests {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         };
         let mut events = vec![
             mk(5, "I DO NOT WANT TO"),

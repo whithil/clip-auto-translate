@@ -508,6 +508,9 @@ pub struct SubtitleEvent {
     /// Optional Kitten-ASR emotion/delivery profile strictly for AI dubbing direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dub_emotion: Option<DubEmotionProfile>,
+    /// Whether this block should be spoken in Scene 4 AI dubbing (independent of visual subtitle `enabled`).
+    #[serde(default = "default_true")]
+    pub dub_enabled: bool,
 }
 
 fn default_confidence() -> f32 {

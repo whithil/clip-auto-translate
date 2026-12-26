@@ -1282,6 +1282,7 @@ mod tests {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         };
         let (mask, bbox_opt) = build_tight_text_mask(&rgb, w, h, &[&ev], 2, false);
         let bbox = bbox_opt.unwrap();
@@ -1343,6 +1344,7 @@ mod tests {
             reveal_steps: Vec::new(),
             dub_script: String::new(),
             dub_emotion: None,
+            dub_enabled: true,
         };
         let (mask, _) = build_tight_text_mask(&rgb, w, h, &[&ev], 2, true);
         // Black pill border pixel (x=22, y=35) MUST be masked

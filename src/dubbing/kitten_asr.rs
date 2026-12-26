@@ -134,7 +134,7 @@ where
     let enabled_indices: Vec<usize> = events
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.enabled && !e.effective_dub_text().is_empty())
+        .filter(|(_, e)| e.enabled && e.dub_enabled && !e.effective_dub_text().is_empty())
         .map(|(i, _)| i)
         .collect();
     let total = enabled_indices.len().max(1);
