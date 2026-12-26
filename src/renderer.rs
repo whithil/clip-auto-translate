@@ -1,10 +1,142 @@
-use crate::ass::wrap_text_balanced;
+use crate::ass::{progressive_visible_cutoff_bytes, wrap_text_balanced};
 use crate::model::{
     AspectPreset, CleanMethod, EditorialProfile, PositionMode, ReframeConfig, RgbaColor, RoiBox,
     RoiKind, StyleConfig, SubtitleEvent, TextAlign,
 };
-use cosmic_text::{Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
+use cosmic_text::{
+    fontdb, Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
+
+static LIBASS_SCALE_CACHE: OnceLock<Mutex<HashMap<String, f32>>> = OnceLock::new();
+
+/// Parse TrueType/OpenType/TTC `head` + `OS/2` (`usWinAscent + usWinDescent`) or `hhea` tables
+/// to compute the exact ratio `libass` divides `Fontsize` by (`(usWinAscent + usWinDescent) / unitsPerEm`).
+/// Multiplying a visual EM pixel size by this factor makes `libass` render 1:1 with `cosmic-text`
+/// and original video cap heights across all font families (e.g. `Noto Sans` ≈ 1.519, `DejaVu Sans` ≈ 1.164).
+pub fn parse_ttf_libass_ratio(data: &[u8], face_index: u32) -> Option<f32> {
+    if data.len() < 12 {
+        return None;
+    }
+    let off0: usize = if &data[0..4] == b"ttcf" {
+        if data.len() < 16 {
+            return None;
+        }
+        let num_fonts = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+        if num_fonts == 0 {
+            return None;
+        }
+        let idx = (face_index as usize).min(num_fonts - 1);
+        let rec = 12 + idx * 4;
+        if data.len() < rec + 4 {
+            return None;
+        }
+        u32::from_be_bytes([data[rec], data[rec + 1], data[rec + 2], data[rec + 3]]) as usize
+    } else {
+        0
+    };
+
+    if data.len() < off0 + 12 {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([data[off0 + 4], data[off0 + 5]]) as usize;
+    let mut head_tbl: Option<(usize, usize)> = None;
+    let mut os2_tbl: Option<(usize, usize)> = None;
+    let mut hhea_tbl: Option<(usize, usize)> = None;
+
+    for i in 0..num_tables {
+        let rec = off0 + 12 + i * 16;
+        if data.len() < rec + 16 {
+            break;
+        }
+        let tag = &data[rec..rec + 4];
+        let offset =
+            u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]])
+                as usize;
+        let length =
+            u32::from_be_bytes([data[rec + 12], data[rec + 13], data[rec + 14], data[rec + 15]])
+                as usize;
+        if offset.checked_add(length).map(|end| end <= data.len()).unwrap_or(false) {
+            match tag {
+                b"head" => head_tbl = Some((offset, length)),
+                b"OS/2" => os2_tbl = Some((offset, length)),
+                b"hhea" => hhea_tbl = Some((offset, length)),
+                _ => {}
+            }
+        }
+    }
+
+    let (head_off, head_len) = head_tbl?;
+    if head_len < 20 {
+        return None;
+    }
+    let upm = u16::from_be_bytes([data[head_off + 18], data[head_off + 19]]) as f32;
+    if upm < 16.0 {
+        return None;
+    }
+
+    if let Some((os2_off, os2_len)) = os2_tbl {
+        if os2_len >= 78 {
+            let win_asc = u16::from_be_bytes([data[os2_off + 74], data[os2_off + 75]]) as f32;
+            let win_desc = u16::from_be_bytes([data[os2_off + 76], data[os2_off + 77]]) as f32;
+            let win_sum = win_asc + win_desc;
+            if win_sum > 0.0 {
+                return Some((win_sum / upm).clamp(1.0, 2.2));
+            }
+        }
+    }
+
+    if let Some((hhea_off, hhea_len)) = hhea_tbl {
+        if hhea_len >= 8 {
+            let asc = i16::from_be_bytes([data[hhea_off + 4], data[hhea_off + 5]]) as i32;
+            let desc = i16::from_be_bytes([data[hhea_off + 6], data[hhea_off + 7]]) as i32;
+            let h_sum = (asc - desc) as f32;
+            if h_sum > 0.0 {
+                return Some((h_sum / upm).clamp(1.0, 2.2));
+            }
+        }
+    }
+
+    None
+}
+
+/// Return the cached `libass` `Fontsize` compensation multiplier for `font_family`.
+pub fn libass_font_scale_factor(font_family: &str) -> f32 {
+    let key = font_family.trim().to_string();
+    let cache = LIBASS_SCALE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached;
+        }
+    }
+
+    let computed = {
+        let fs = FontSystem::new();
+        let db = fs.db();
+        let query = fontdb::Query {
+            families: &[fontdb::Family::Name(&key), fontdb::Family::SansSerif],
+            weight: fontdb::Weight::NORMAL,
+            ..Default::default()
+        };
+        db.query(&query)
+            .and_then(|id| db.with_face_data(id, |data, face_index| parse_ttf_libass_ratio(data, face_index)).flatten())
+    }
+    .unwrap_or_else(|| {
+        let lower = key.to_ascii_lowercase();
+        if lower.contains("noto") || lower.contains("inter") || lower.contains("ubuntu") {
+            1.52
+        } else {
+            1.20
+        }
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, computed);
+    }
+    computed
+}
 
 /// Discover installed system font families (sorted, deduplicated) using `cosmic-text`.
 pub fn list_system_fonts() -> Vec<String> {
@@ -138,8 +270,20 @@ pub fn composite_preview_bgra(
             }
             let eff_fs = opts.style.effective_font_size(ev, opts.src_w, opts.src_h);
             let safe_src_w = (opts.src_w as f32 - opts.style.margin_h as f32 * 2.0).max(160.0);
+            let is_landscape = opts.src_w >= opts.src_h;
             let wrap_src_w = match opts.style.editorial_profile {
-                EditorialProfile::ShortFormMobile => (opts.src_w as f32 * 0.82).min(safe_src_w).max(180.0),
+                EditorialProfile::ShortFormMobile => {
+                    let base_w = (opts.src_w as f32 * 0.82).min(safe_src_w).max(180.0);
+                    if is_landscape {
+                        if let Some([x0, _, x1, _]) = ev.bbox_px {
+                            ((x1 - x0) as f32).max(base_w).min(safe_src_w).max(180.0)
+                        } else {
+                            base_w
+                        }
+                    } else {
+                        base_w
+                    }
+                }
                 EditorialProfile::ClassicCinema => safe_src_w,
                 EditorialProfile::FaithfulMirror => {
                     if let Some([x0, _, x1, _]) = ev.bbox_px {
@@ -150,8 +294,13 @@ pub fn composite_preview_bgra(
                 }
             };
             let text = wrap_text_balanced(text_raw, wrap_src_w, eff_fs);
-            // Match libass visual cap height (~0.82 of ASS EM Fontsize in cosmic-text)
-            let scaled_font = (eff_fs * 0.82 * sy).clamp(11.0, 96.0);
+            let visible_cutoff = if ev.reveal_steps.len() >= 2 {
+                progressive_visible_cutoff_bytes(&text, &ev.reveal_steps, opts.timestamp_ms)
+            } else {
+                None
+            };
+            // `eff_fs` is calibrated in visual EM pixels, matching `libass` 1:1 via `libass_font_scale_factor`!
+            let scaled_font = (eff_fs * sy).clamp(11.0, 220.0);
             let metrics = Metrics::new(scaled_font, scaled_font * 1.22);
             let mut buffer = Buffer::new(font_system, metrics);
             buffer.set_size(Some((wrap_src_w * sx).max(80.0)), Some(frame_h as f32 * 0.55));
@@ -265,7 +414,7 @@ pub fn composite_preview_bgra(
             // Shadow + simple 4-way outline + primary fill
             let sh = (opts.style.shadow_depth * sy).round() as i32;
             if sh > 0 {
-                draw_buffer_glyphs(
+                draw_buffer_glyphs_clipped(
                     &mut pixmap,
                     font_system,
                     swash_cache,
@@ -273,12 +422,13 @@ pub fn composite_preview_bgra(
                     origin_x + sh as f32,
                     origin_y + sh as f32,
                     opts.style.shadow_color,
+                    visible_cutoff,
                 );
             }
             let ow = (opts.style.outline_width * sy).round().clamp(0.0, 4.0) as i32;
             if ow > 0 {
                 for &(dx, dy) in &[(-ow, 0), (ow, 0), (0, -ow), (0, ow), (-ow, -ow), (ow, ow)] {
-                    draw_buffer_glyphs(
+                    draw_buffer_glyphs_clipped(
                         &mut pixmap,
                         font_system,
                         swash_cache,
@@ -286,6 +436,7 @@ pub fn composite_preview_bgra(
                         origin_x + dx as f32,
                         origin_y + dy as f32,
                         opts.style.outline_color,
+                        visible_cutoff,
                     );
                 }
             }
@@ -294,7 +445,7 @@ pub fn composite_preview_bgra(
             } else {
                 opts.style.primary_color
             };
-            draw_buffer_glyphs(
+            draw_buffer_glyphs_clipped(
                 &mut pixmap,
                 font_system,
                 swash_cache,
@@ -302,6 +453,7 @@ pub fn composite_preview_bgra(
                 origin_x,
                 origin_y,
                 primary_col,
+                visible_cutoff,
             );
         }
     }
@@ -641,12 +793,47 @@ fn draw_buffer_glyphs(
     oy: f32,
     color: RgbaColor,
 ) {
+    draw_buffer_glyphs_clipped(pixmap, font_system, swash_cache, buffer, ox, oy, color, None);
+}
+
+fn draw_buffer_glyphs_clipped(
+    pixmap: &mut Pixmap,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    buffer: &Buffer,
+    ox: f32,
+    oy: f32,
+    color: RgbaColor,
+    max_visible_bytes: Option<usize>,
+) {
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
     let data = pixmap.data_mut();
 
+    // Compute starting byte offset of each logical line in `buffer.lines` for progressive clipping
+    let line_offsets: Vec<usize> = if max_visible_bytes.is_some() {
+        let mut acc = 0usize;
+        buffer
+            .lines
+            .iter()
+            .map(|line| {
+                let start = acc;
+                acc += line.text().len() + 1; // +1 for '\n' separator
+                start
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     for run in buffer.layout_runs() {
+        let line_base = line_offsets.get(run.line_i).copied().unwrap_or(0);
         for glyph in run.glyphs.iter() {
+            if let Some(cutoff) = max_visible_bytes {
+                if line_base + glyph.start >= cutoff {
+                    continue;
+                }
+            }
             let physical = glyph.physical((ox, oy + run.line_y), 1.0);
             let Some(img) = swash_cache.get_image(font_system, physical.cache_key) else {
                 continue;
@@ -695,5 +882,63 @@ fn draw_buffer_glyphs(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal synthetic TrueType sfnt buffer containing `head` (UPM) and `OS/2` (winAsc + winDesc).
+    fn build_synthetic_ttf(upm: u16, win_asc: u16, win_desc: u16) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // sfnt header: scalerType (4), numTables=2 (2), searchRange (2), entrySelector (2), rangeShift (2)
+        buf.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+        buf.extend_from_slice(&2u16.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 6]);
+        let head_off: u32 = 12 + 2 * 16; // 44
+        let head_len: u32 = 54;
+        let os2_off: u32 = head_off + head_len; // 98
+        let os2_len: u32 = 86;
+
+        // Table directory: head
+        buf.extend_from_slice(b"head");
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&head_off.to_be_bytes());
+        buf.extend_from_slice(&head_len.to_be_bytes());
+        // Table directory: OS/2
+        buf.extend_from_slice(b"OS/2");
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&os2_off.to_be_bytes());
+        buf.extend_from_slice(&os2_len.to_be_bytes());
+
+        // head table (54 bytes, unitsPerEm at offset 18..20)
+        let mut head = vec![0u8; head_len as usize];
+        head[18..20].copy_from_slice(&upm.to_be_bytes());
+        buf.extend_from_slice(&head);
+
+        // OS/2 table (86 bytes, usWinAscent at 74..76, usWinDescent at 76..78)
+        let mut os2 = vec![0u8; os2_len as usize];
+        os2[74..76].copy_from_slice(&win_asc.to_be_bytes());
+        os2[76..78].copy_from_slice(&win_desc.to_be_bytes());
+        buf.extend_from_slice(&os2);
+        buf
+    }
+
+    #[test]
+    fn test_libass_font_scale_factor_matches_ttf() {
+        // Noto Sans metrics: UPM=1000, winAsc=1069, winDesc=450 -> 1.519
+        let noto_ttf = build_synthetic_ttf(1000, 1069, 450);
+        let noto_ratio = parse_ttf_libass_ratio(&noto_ttf, 0).expect("should parse synthetic Noto TTF");
+        assert!((noto_ratio - 1.519).abs() < 0.002, "got {}", noto_ratio);
+
+        // DejaVu Sans metrics: UPM=2048, winAsc=1901, winDesc=483 -> 1.164
+        let dejavu_ttf = build_synthetic_ttf(2048, 1901, 483);
+        let dejavu_ratio = parse_ttf_libass_ratio(&dejavu_ttf, 0).expect("should parse synthetic DejaVu TTF");
+        assert!((dejavu_ratio - 1.164).abs() < 0.002, "got {}", dejavu_ratio);
+
+        // Live system font lookup sanity check
+        let sys_noto = libass_font_scale_factor("Noto Sans");
+        assert!(sys_noto >= 1.30 && sys_noto <= 1.80, "unexpected Noto Sans libass factor: {}", sys_noto);
     }
 }

@@ -385,6 +385,16 @@ impl EditorialProfile {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RevealStep {
+    pub start_ms: u64,
+    /// Cumulative fraction of full text revealed by this step in `(0.0..=1.0]`.
+    pub progress: f32,
+    /// Active bounding box up to this step in source video pixels (used for surgical cleaning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox_px: Option<[u32; 4]>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubtitleEvent {
     pub id: usize,
@@ -448,6 +458,10 @@ pub struct SubtitleEvent {
     /// (e.g. "IA: Estampa de roupa", "Auto: Marca d'água"). Cleared when manually re-enabled.
     #[serde(default)]
     pub filter_reason: Option<String>,
+    /// Non-empty when OCR detected incremental/typewriter word-by-word text growth.
+    /// Consolidates the whole sentence into 1 clean event while preserving creator pacing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reveal_steps: Vec<RevealStep>,
 }
 
 fn default_confidence() -> f32 {
@@ -490,10 +504,11 @@ impl SubtitleEvent {
             .count()
             .max(6);
         let by_time = (self.duration_sec().max(0.8) * 18.0).round() as usize;
+        let upper = ((en_chars as f32 * 1.35).ceil() as usize).clamp(72, 260);
         match profile {
             EditorialProfile::ShortFormMobile => {
-                let target = ((en_chars as f32 * 1.15).round() as usize).clamp(14, 72);
-                target.min(by_time.max(14)).clamp(14, 72)
+                let target = ((en_chars as f32 * 1.15).round() as usize).clamp(14, upper);
+                target.min(by_time.max(14)).clamp(14, upper)
             }
             EditorialProfile::FaithfulMirror | EditorialProfile::ClassicCinema => {
                 let by_orig = ((en_chars as f32 * 1.38).round() as usize).clamp(20, 96);
@@ -774,22 +789,22 @@ pub struct StyleConfig {
 }
 
 impl StyleConfig {
-    /// Compute a comfortable proportional base font size for a video of `(w, h)`.
+    /// Compute a comfortable proportional base font size (in visual EM pixels) for a video of `(w, h)`.
     /// Keeps vertical `9:16` clips crisp and prevents oversized overflow.
     pub fn base_font_size_for_video(w: u32, h: u32) -> f32 {
         let min_dim = w.min(h).max(320) as f32;
-        (min_dim * 0.056).clamp(24.0, 52.0).round()
+        (min_dim * 0.062).clamp(26.0, 72.0).round()
     }
 
-    /// Resolve effective ASS `Fontsize` in output pixels for a specific `SubtitleEvent`.
+    /// Resolve effective visual EM font size in output pixels for a specific `SubtitleEvent`.
     pub fn effective_font_size(&self, ev: &SubtitleEvent, out_w: u32, out_h: u32) -> f32 {
         let base = Self::base_font_size_for_video(out_w, out_h);
         let ev_scale = ev.font_scale.clamp(0.5, 2.0);
-        let ceiling = (out_w.min(out_h) as f32 * 0.14).max(52.0);
+        let ceiling = (out_w.min(out_h) as f32 * 0.20).max(68.0);
 
         if self.editorial_profile == EditorialProfile::ClassicCinema {
             let user_mult = (self.font_size / 36.0).clamp(0.7, 1.8);
-            return (base * user_mult * ev_scale).clamp(24.0, 68.0);
+            return (base * user_mult * ev_scale).clamp(24.0, 80.0);
         }
 
         let mut size = if self.auto_scale_from_bbox {
@@ -807,10 +822,10 @@ impl StyleConfig {
 
         if self.editorial_profile == EditorialProfile::ShortFormMobile {
             // Mobile readability floor: never let localized text shrink to unreadable micro-text!
-            let floor = if ev.has_box_bg || ev.estimated_font_px.unwrap_or(0.0) >= 30.0 {
-                (out_h as f32 * 0.044).clamp(30.0, 56.0)
+            let floor = if ev.has_box_bg || ev.estimated_font_px.unwrap_or(0.0) >= 36.0 {
+                (out_h as f32 * 0.046).clamp(32.0, 68.0)
             } else {
-                (out_h as f32 * 0.032).clamp(24.0, 42.0)
+                (out_h as f32 * 0.036).clamp(26.0, 52.0)
             };
             size = size.max(floor);
         }

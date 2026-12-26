@@ -77,6 +77,7 @@ pub fn render_subtitles_panel(app: &StudioApp, cx: &mut Context<StudioApp>) -> i
                             motion_jitter_px: 0.0,
                             pixel_instability: 0.0,
                             filter_reason: None,
+                            reveal_steps: Vec::new(),
                         });
                         this.selected_event_idx = this.ocr_events.len() - 1;
                         this.bump_ass_preview();

@@ -133,6 +133,7 @@ pub fn parse_srt_or_vtt(content: &str) -> Vec<SubtitleEvent> {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         });
         id_counter += 1;
     }
@@ -194,6 +195,7 @@ pub fn parse_ass_events(content: &str) -> Vec<SubtitleEvent> {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         });
         id_counter += 1;
     }
@@ -324,6 +326,7 @@ mod tests {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         }];
         save_ocr_cache_yaml(&tmp, &info, &events).unwrap();
         let loaded = load_ocr_cache_yaml(&tmp).unwrap();

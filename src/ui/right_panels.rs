@@ -256,7 +256,7 @@ fn render_style_panel(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl Into
                             "+",
                             HelpTopic::FontSize,
                             |this, _, _, cx| {
-                                this.style.font_size = (this.style.font_size + 2.0).min(110.0);
+                                this.style.font_size = (this.style.font_size + 2.0).min(180.0);
                                 this.bump_ass_preview();
                                 cx.notify();
                             },

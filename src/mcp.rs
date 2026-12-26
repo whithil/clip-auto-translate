@@ -1479,6 +1479,7 @@ mod tests {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         });
 
         let curate_resp = handle_jsonrpc_message(

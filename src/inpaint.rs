@@ -62,10 +62,52 @@ pub fn dilate_bbox(bbox: [u32; 4], pad: u32, w: u32, h: u32) -> [u32; 4] {
     ]
 }
 
+/// Check whether the 6px outer halo around `box_clamped` is a uniform solid background
+/// (e.g. pure black tweet/meme card). When uniform, masking the full dilated `line_bbox`
+/// erases 100% of anti-aliased letters and punctuation with zero specks left behind.
+fn is_uniform_halo(rgb: &[u8], w: u32, h: u32, box_clamped: [u32; 4]) -> bool {
+    let [bx0, by0, bx1, by1] = box_clamped;
+    let pad = 6u32;
+    let rx0 = bx0.saturating_sub(pad);
+    let ry0 = by0.saturating_sub(pad);
+    let rx1 = (bx1 + pad).min(w);
+    let ry1 = (by1 + pad).min(h);
+
+    let mut samples: Vec<[f32; 3]> = Vec::new();
+    for y in (ry0..ry1).step_by(2) {
+        for x in (rx0..rx1).step_by(3) {
+            if x >= bx0 && x < bx1 && y >= by0 && y < by1 {
+                continue;
+            }
+            let idx = ((y * w + x) * 3) as usize;
+            samples.push([rgb[idx] as f32, rgb[idx + 1] as f32, rgb[idx + 2] as f32]);
+        }
+    }
+    if samples.len() < 12 {
+        return false;
+    }
+    let n = samples.len() as f32;
+    let mr = samples.iter().map(|s| s[0]).sum::<f32>() / n;
+    let mg = samples.iter().map(|s| s[1]).sum::<f32>() / n;
+    let mb = samples.iter().map(|s| s[2]).sum::<f32>() / n;
+    let var = samples
+        .iter()
+        .map(|s| {
+            let dr = s[0] - mr;
+            let dg = s[1] - mg;
+            let db = s[2] - mb;
+            (dr * dr + dg * dg + db * db) / 3.0
+        })
+        .sum::<f32>()
+        / n;
+    var.sqrt() < 15.0
+}
+
 /// Build a tight, non-rectangular binary mask (`1 = fill hole`, `0 = keep pixel`) for all active
 /// events at the current frame. Uses individual `line_bboxes_px` (T-shaped multi-line masks!)
 /// and glyph/stroke refinement on non-boxed text so hands, faces, and clothing around the letters
 /// stay 100% untouched.
+#[allow(dead_code)]
 pub fn build_tight_text_mask(
     rgb: &[u8],
     w: u32,
@@ -74,16 +116,40 @@ pub fn build_tight_text_mask(
     dilation_px: u32,
     replace_original_box_bg: bool,
 ) -> (Vec<u8>, Option<[u32; 4]>) {
+    build_tight_text_mask_at_time(
+        rgb,
+        w,
+        h,
+        active_events,
+        dilation_px,
+        replace_original_box_bg,
+        None,
+        34,
+    )
+}
+
+/// Time-aware variant of `build_tight_text_mask` that clips incremental (`reveal_steps`) events
+/// to the active reveal region (with 2-frame lookahead) before the final line spawns.
+pub fn build_tight_text_mask_at_time(
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+    active_events: &[&SubtitleEvent],
+    dilation_px: u32,
+    replace_original_box_bg: bool,
+    ts_ms: Option<u64>,
+    frame_ms: u64,
+) -> (Vec<u8>, Option<[u32; 4]>) {
     let mut mask = vec![0u8; (w * h) as usize];
     let mut min_x = w;
     let mut min_y = h;
     let mut max_x = 0u32;
     let mut max_y = 0u32;
 
-    let tight_pad = dilation_px.clamp(2, 5);
+    let box_pad = (dilation_px as f32 * 0.55).round().clamp(3.0, 14.0) as u32;
 
     for ev in active_events {
-        let sub_boxes: Vec<[u32; 4]> = if !ev.line_bboxes_px.is_empty() {
+        let mut sub_boxes: Vec<[u32; 4]> = if !ev.line_bboxes_px.is_empty() {
             ev.line_bboxes_px.clone()
         } else if let Some(b) = ev.bbox_px {
             vec![b]
@@ -91,15 +157,56 @@ pub fn build_tight_text_mask(
             continue;
         };
 
+        // For multi-line incremental events before the final line spawns, only filter out future
+        // lines vertically (NEVER clip horizontally within an active line so narrow words like
+        // `"1"` or `"I"` are ALWAYS erased on the exact frame they appear!).
+        if sub_boxes.len() >= 2 {
+            if let (Some(t), Some(last_step)) = (ts_ms, ev.reveal_steps.last()) {
+                if ev.reveal_steps.len() >= 2 && t + frame_ms * 2 < last_step.start_ms {
+                    let mut rev_max_y: Option<u32> = None;
+                    for st in &ev.reveal_steps {
+                        if st.start_ms <= t + frame_ms * 2 {
+                            if let Some(sb) = st.bbox_px {
+                                rev_max_y = Some(rev_max_y.map_or(sb[3], |m| m.max(sb[3])));
+                            }
+                        }
+                    }
+                    if let Some(max_y_rev) = rev_max_y {
+                        let y_limit = max_y_rev + box_pad + 24;
+                        let active_lines: Vec<[u32; 4]> = sub_boxes
+                            .iter()
+                            .copied()
+                            .filter(|b| b[1] <= y_limit)
+                            .collect();
+                        if !active_lines.is_empty() {
+                            sub_boxes = active_lines;
+                        }
+                    }
+                }
+            }
+        }
+
+        let stroke_dilate_r: isize = ((ev.estimated_font_px.unwrap_or(32.0) * 0.11).round() as isize)
+            .clamp(4, 10);
+
         for raw_box in sub_boxes {
-            let box_clamped = dilate_bbox(raw_box, tight_pad, w, h);
+            let line_h = raw_box[3].saturating_sub(raw_box[1]).max(12) as f32;
+            let pad_x = box_pad.max((line_h * 0.18).round() as u32).min(24);
+            let pad_top = box_pad.max((line_h * 0.22).round() as u32).min(28);
+            let pad_bot = box_pad.max((line_h * 0.48).round() as u32).min(42);
+            let box_clamped = [
+                raw_box[0].saturating_sub(pad_x),
+                raw_box[1].saturating_sub(pad_top),
+                (raw_box[2] + pad_x).min(w),
+                (raw_box[3] + pad_bot).min(h),
+            ];
             let [bx0, by0, bx1, by1] = box_clamped;
             if bx1 <= bx0 || by1 <= by0 {
                 continue;
             }
 
             let mut used_glyph_mask = false;
-            if !ev.has_box_bg {
+            if !ev.has_box_bg && !is_uniform_halo(rgb, w, h, box_clamped) {
                 if let Some(fg) = ev.fg_color {
                     let bw = (bx1 - bx0) as usize;
                     let bh = (by1 - by0) as usize;
@@ -116,18 +223,18 @@ pub fn build_tight_text_mask(
                             let dg = rgb[idx + 1] as i32 - fg.g as i32;
                             let db = rgb[idx + 2] as i32 - fg.b as i32;
                             let dist_sq = dr * dr + dg * dg + db * db;
-                            if dist_sq < 90 * 90 {
+                            if dist_sq < 105 * 105 {
                                 local[ly * bw + lx] = 1;
                                 fg_hits += 1;
                             }
                         }
                     }
 
-                    // Step 2: dilate stroke mask by 4px to cover dark outline & anti-aliasing halo
+                    // Step 2: dilate stroke mask proportionally to font height to swallow dark outlines & halos
                     let total = (bw * bh).max(1);
                     if fg_hits > 8 && (fg_hits as f32 / total as f32) < 0.65 {
                         let mut dilated = vec![0u8; bw * bh];
-                        let r: isize = 4;
+                        let r = stroke_dilate_r;
                         for ly in 0..bh {
                             for lx in 0..bw {
                                 if local[ly * bw + lx] == 1 {
@@ -325,7 +432,15 @@ pub fn clean_hardsubs(
     let mut decoder = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(video_path)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+        .args([
+            "-vf",
+            &format!("fps={:.6}", fps),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -344,7 +459,7 @@ pub fn clean_hardsubs(
             "-s",
             &format!("{}x{}", w, h),
             "-r",
-            &format!("{:.4}", fps),
+            &format!("{:.6}", fps),
             "-i",
             "pipe:0",
             "-i",
@@ -377,8 +492,10 @@ pub fn clean_hardsubs(
 
     let mut buf = vec![0u8; frame_bytes];
     let mut last_clean_frame: Option<Vec<u8>> = None;
-    let mut prev_inpainted: Option<(Vec<u8>, Vec<u8>, [u32; 4])> = None; // (raw_ref, filled_buf, mask_bbox)
+    // (raw_ref, filled_buf, mask_bbox, mask_count, mask_hash)
+    let mut prev_inpainted: Option<(Vec<u8>, Vec<u8>, [u32; 4], usize, u64)> = None;
     let mut frame_idx = 0usize;
+    let frame_ms = (1000.0 / fps).round().max(8.0) as u64;
 
     loop {
         if cancelled
@@ -398,42 +515,96 @@ pub fn clean_hardsubs(
         }
 
         let ts_ms = ((frame_idx as f64 / fps) * 1000.0).round() as u64;
-        let active: Vec<&SubtitleEvent> = enabled_events
+        let mut active: Vec<&SubtitleEvent> = enabled_events
             .iter()
             .copied()
-            .filter(|e| ts_ms >= e.start_ms.saturating_sub(50) && ts_ms <= e.end_ms + 50)
+            .filter(|e| ts_ms + frame_ms >= e.start_ms && ts_ms <= e.end_ms + frame_ms)
             .collect();
 
+        // Bridge micro cross-fade gaps (<= 380ms) between sequential captions in the same vertical
+        // band (cleaning mask ONLY — does NOT alter ASS subtitle timestamps) so fade-out/fade-in
+        // tails between rapid CapCut/Reels chunks never flash through!
+        for i in 0..enabled_events.len() {
+            let prev = enabled_events[i];
+            if ts_ms <= prev.end_ms {
+                continue;
+            }
+            for &next in &enabled_events {
+                if next.id == prev.id || next.start_ms <= prev.end_ms {
+                    continue;
+                }
+                if ts_ms < next.start_ms
+                    && next.start_ms.saturating_sub(prev.end_ms) <= 380
+                    && events_same_vertical_band(prev, next)
+                {
+                    if !active.iter().any(|e| e.id == prev.id) {
+                        active.push(prev);
+                    }
+                    if !active.iter().any(|e| e.id == next.id) {
+                        active.push(next);
+                    }
+                }
+            }
+        }
+
         if active.is_empty() {
-            last_clean_frame = Some(buf.clone());
+            // Only cache a clean reference frame when safely clear of any event boundary (>= 180ms)
+            // so a slightly early/late hardsub frame can NEVER poison `last_clean_frame`!
+            let near_boundary = enabled_events.iter().any(|e| {
+                ts_ms + 180 >= e.start_ms && ts_ms <= e.end_ms + 180
+            });
+            if !near_boundary {
+                last_clean_frame = Some(buf.clone());
+            }
             prev_inpainted = None;
         } else {
-            let (mask, mask_bbox_opt) = build_tight_text_mask(
+            let (mask, mask_bbox_opt) = build_tight_text_mask_at_time(
                 &buf,
                 w,
                 h,
                 &active,
                 dilation_px,
                 replace_original_box_bg,
+                Some(ts_ms),
+                frame_ms,
             );
             if let Some(mask_bbox) = mask_bbox_opt {
+                let (mask_count, mask_hash) = mask_fingerprint(&mask, w, h, mask_bbox);
                 let raw_before = buf.clone();
                 let mut done_via_temporal = false;
 
-                // 1. Clean-frame temporal propagation when background halo is static
-                if matches!(method, CleanMethod::MiganTight | CleanMethod::TemporalLama) {
+                // 0. If the outer halo around `mask_bbox` is a smooth solid/gradient (e.g. twilight sky
+                //    or black tweet card), bilinear gradient interpolation from the border pixels is
+                //    instant, 100% seamless, and immune to neural hallucination or stale-frame ghosts!
+                if is_uniform_halo(&buf, w, h, mask_bbox) {
+                    fill_smooth_gradient_from_border(&mut buf, &mask, w, h, mask_bbox);
+                    done_via_temporal = true;
+                }
+
+                // 1. Clean-frame temporal propagation ONLY when halo is static, clean_ref truly differs
+                //    from current text, AND clean_ref's own interior is proven free of stray text!
+                if !done_via_temporal && matches!(method, CleanMethod::MiganTight | CleanMethod::TemporalLama) {
                     if let Some(ref clean_ref) = last_clean_frame {
-                        if halo_sad(clean_ref, &buf, w, h, mask_bbox) < 12.0 {
+                        if halo_sad(clean_ref, &buf, w, h, mask_bbox) < 10.0
+                            && mask_interior_sad(clean_ref, &buf, &mask, w, h, mask_bbox) >= 16.0
+                            && mask_matches_halo_color(clean_ref, &mask, w, h, mask_bbox)
+                        {
                             copy_masked_pixels(clean_ref, &mut buf, &mask, w, h, mask_bbox);
                             done_via_temporal = true;
                         }
                     }
                 }
 
-                // 2. Previous-inpainted frame reuse when halo barely moved (huge speedup + zero flicker!)
+                // 2. Previous-inpainted frame reuse ONLY when mask shape is identical and halo is static
                 if !done_via_temporal {
-                    if let Some((ref prev_raw, ref prev_filled, prev_box)) = prev_inpainted {
-                        if prev_box == mask_bbox && halo_sad(prev_raw, &buf, w, h, mask_bbox) < 8.5 {
+                    if let Some((ref prev_raw, ref prev_filled, prev_box, prev_cnt, prev_h)) =
+                        prev_inpainted
+                    {
+                        if prev_box == mask_bbox
+                            && prev_cnt == mask_count
+                            && prev_h == mask_hash
+                            && halo_sad(prev_raw, &buf, w, h, mask_bbox) < 8.5
+                        {
                             copy_masked_pixels(prev_filled, &mut buf, &mask, w, h, mask_bbox);
                             done_via_temporal = true;
                         }
@@ -471,13 +642,15 @@ pub fn clean_hardsubs(
 
                     // Gentle temporal EMA smoothing on masked pixels to eliminate flicker
                     if matches!(method, CleanMethod::MiganTight | CleanMethod::TemporalLama) {
-                        if let Some((_, ref prev_filled, prev_box)) = prev_inpainted {
-                            if prev_box == mask_bbox {
+                        if let Some((_, ref prev_filled, prev_box, prev_cnt, prev_h)) = prev_inpainted
+                        {
+                            if prev_box == mask_bbox && prev_cnt == mask_count && prev_h == mask_hash
+                            {
                                 blend_masked_ema(&mut buf, prev_filled, &mask, w, h, mask_bbox, 0.22);
                             }
                         }
                     }
-                    prev_inpainted = Some((raw_before, buf.clone(), mask_bbox));
+                    prev_inpainted = Some((raw_before, buf.clone(), mask_bbox, mask_count, mask_hash));
                 }
             }
         }
@@ -509,6 +682,157 @@ pub fn clean_hardsubs(
         cb(1.0, "Remoção de hardsubs concluída (VRAM liberada).");
     }
     Ok(out_video_path.to_path_buf())
+}
+
+fn events_same_vertical_band(a: &SubtitleEvent, b: &SubtitleEvent) -> bool {
+    let (Some(ba), Some(bb)) = (a.bbox_px, b.bbox_px) else {
+        return !a.block_label.is_empty() && a.block_label == b.block_label;
+    };
+    let v_overlap = ba[3].min(bb[3]).saturating_sub(ba[1].max(bb[1])) as f32;
+    let min_h = ba[3]
+        .saturating_sub(ba[1])
+        .min(bb[3].saturating_sub(bb[1]))
+        .max(1) as f32;
+    let h_overlap = ba[2].min(bb[2]).saturating_sub(ba[0].max(bb[0]));
+    v_overlap >= min_h * 0.45 && h_overlap > 0
+}
+
+/// Seamlessly fill masked pixels on a smooth solid/gradient background (such as a dark tweet card
+/// or twilight sky) by vertically interpolating from the nearest unmasked top & bottom border pixels.
+fn fill_smooth_gradient_from_border(
+    rgb: &mut [u8],
+    mask: &[u8],
+    w: u32,
+    h: u32,
+    bbox: [u32; 4],
+) {
+    let [x0, y0, x1, y1] = bbox;
+    let top_y = y0.saturating_sub(2);
+    let bot_y = (y1 + 1).min(h.saturating_sub(1));
+    let span_y = (bot_y.saturating_sub(top_y)).max(1) as f32;
+
+    for x in x0..x1.min(w) {
+        let t_idx = ((top_y * w + x) * 3) as usize;
+        let b_idx = ((bot_y * w + x) * 3) as usize;
+        let tr = rgb[t_idx] as f32;
+        let tg = rgb[t_idx + 1] as f32;
+        let tb = rgb[t_idx + 2] as f32;
+        let br = rgb[b_idx] as f32;
+        let bg = rgb[b_idx + 1] as f32;
+        let bb = rgb[b_idx + 2] as f32;
+
+        for y in y0..y1.min(h) {
+            if mask[(y * w + x) as usize] == 1 {
+                let alpha = ((y.saturating_sub(top_y)) as f32 / span_y).clamp(0.0, 1.0);
+                let idx = ((y * w + x) * 3) as usize;
+                rgb[idx] = (tr * (1.0 - alpha) + br * alpha).round().clamp(0.0, 255.0) as u8;
+                rgb[idx + 1] = (tg * (1.0 - alpha) + bg * alpha).round().clamp(0.0, 255.0) as u8;
+                rgb[idx + 2] = (tb * (1.0 - alpha) + bb * alpha).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Verify that `ref_buf` does NOT contain stray high-contrast text inside `mask` by comparing
+/// its masked interior pixels against its own outer halo mean color.
+fn mask_matches_halo_color(
+    ref_buf: &[u8],
+    mask: &[u8],
+    w: u32,
+    h: u32,
+    bbox: [u32; 4],
+) -> bool {
+    let [x0, y0, x1, y1] = bbox;
+    let ring = 6u32;
+    let rx0 = x0.saturating_sub(ring);
+    let ry0 = y0.saturating_sub(ring);
+    let rx1 = (x1 + ring).min(w);
+    let ry1 = (y1 + ring).min(h);
+    let mut hr = 0f32;
+    let mut hg = 0f32;
+    let mut hb = 0f32;
+    let mut hcnt = 0u32;
+    for y in (ry0..ry1).step_by(2) {
+        for x in (rx0..rx1).step_by(2) {
+            if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                continue;
+            }
+            let idx = ((y * w + x) * 3) as usize;
+            hr += ref_buf[idx] as f32;
+            hg += ref_buf[idx + 1] as f32;
+            hb += ref_buf[idx + 2] as f32;
+            hcnt += 1;
+        }
+    }
+    if hcnt == 0 {
+        return false;
+    }
+    hr /= hcnt as f32;
+    hg /= hcnt as f32;
+    hb /= hcnt as f32;
+
+    let mut outliers = 0u32;
+    let mut total = 0u32;
+    for y in (y0..y1.min(h)).step_by(2) {
+        for x in (x0..x1.min(w)).step_by(2) {
+            if mask[(y * w + x) as usize] == 1 {
+                let idx = ((y * w + x) * 3) as usize;
+                let diff = (ref_buf[idx] as f32 - hr).abs()
+                    + (ref_buf[idx + 1] as f32 - hg).abs()
+                    + (ref_buf[idx + 2] as f32 - hb).abs();
+                if diff > 90.0 {
+                    outliers += 1;
+                }
+                total += 1;
+            }
+        }
+    }
+    total > 0 && (outliers as f32 / total as f32) < 0.06
+}
+
+fn mask_fingerprint(mask: &[u8], w: u32, h: u32, bbox: [u32; 4]) -> (usize, u64) {
+    let [x0, y0, x1, y1] = bbox;
+    let mut count = 0usize;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for y in (y0..y1.min(h)).step_by(2) {
+        for x in (x0..x1.min(w)).step_by(2) {
+            if mask[(y * w + x) as usize] == 1 {
+                count += 1;
+                hash ^= ((y as u64) << 16) ^ (x as u64);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    (count, hash)
+}
+
+fn mask_interior_sad(
+    ref_buf: &[u8],
+    cur_buf: &[u8],
+    mask: &[u8],
+    w: u32,
+    h: u32,
+    bbox: [u32; 4],
+) -> f32 {
+    let [x0, y0, x1, y1] = bbox;
+    let mut sum = 0u64;
+    let mut cnt = 0u64;
+    for y in (y0..y1.min(h)).step_by(2) {
+        for x in (x0..x1.min(w)).step_by(2) {
+            if mask[(y * w + x) as usize] == 1 {
+                let idx = ((y * w + x) * 3) as usize;
+                sum += ref_buf[idx].abs_diff(cur_buf[idx]) as u64
+                    + ref_buf[idx + 1].abs_diff(cur_buf[idx + 1]) as u64
+                    + ref_buf[idx + 2].abs_diff(cur_buf[idx + 2]) as u64;
+                cnt += 3;
+            }
+        }
+    }
+    if cnt == 0 {
+        0.0
+    } else {
+        sum as f32 / cnt as f32
+    }
 }
 
 fn halo_sad(ref_buf: &[u8], cur_buf: &[u8], w: u32, h: u32, bbox: [u32; 4]) -> f32 {
@@ -955,6 +1279,7 @@ mod tests {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         };
         let (mask, bbox_opt) = build_tight_text_mask(&rgb, w, h, &[&ev], 2, false);
         let bbox = bbox_opt.unwrap();
@@ -1013,6 +1338,7 @@ mod tests {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         };
         let (mask, _) = build_tight_text_mask(&rgb, w, h, &[&ev], 2, true);
         // Black pill border pixel (x=22, y=35) MUST be masked

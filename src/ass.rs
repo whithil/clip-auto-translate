@@ -1,9 +1,140 @@
 use crate::model::{
-    AspectPreset, CleanMethod, EditorialProfile, PositionMode, ReframeConfig, StyleConfig,
-    SubtitleEvent, TextAlign,
+    AspectPreset, CleanMethod, EditorialProfile, PositionMode, ReframeConfig, RevealStep,
+    StyleConfig, SubtitleEvent, TextAlign,
 };
 use anyhow::Result;
 use std::path::Path;
+
+/// Find end byte-offsets of every whitespace-delimited word inside `text`, preserving spaces and `\n`.
+fn word_end_offsets(text: &str) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut in_word = false;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if in_word {
+                ends.push(idx);
+                in_word = false;
+            }
+        } else {
+            in_word = true;
+        }
+    }
+    if in_word {
+        ends.push(text.len());
+    }
+    ends
+}
+
+/// For fast preview (`cosmic-text`), return the byte offset inside `wrapped_text` up to which
+/// words are visible at `timestamp_ms` (or `None` when all words are visible).
+pub fn progressive_visible_cutoff_bytes(
+    wrapped_text: &str,
+    steps: &[RevealStep],
+    timestamp_ms: u64,
+) -> Option<usize> {
+    if steps.len() < 2 {
+        return None;
+    }
+    let word_ends = word_end_offsets(wrapped_text);
+    let total_words = word_ends.len();
+    if total_words <= 1 {
+        return None;
+    }
+    let mut active_progress = steps[0].progress;
+    for st in steps {
+        if st.start_ms <= timestamp_ms {
+            active_progress = st.progress;
+        } else {
+            break;
+        }
+    }
+    let vis_words = ((total_words as f32 * active_progress).ceil() as usize).clamp(1, total_words);
+    if vis_words >= total_words {
+        None
+    } else {
+        Some(word_ends[vis_words - 1])
+    }
+}
+
+/// Build time-sliced ASS dialogue texts for a progressive/incremental event using the
+/// `\alpha&HFF&\3a&HFF&\4a&HFF&` hidden-tail technique so multi-line layout stays 100% locked
+/// from the first word to the last with zero jumping or re-wrapping.
+pub fn build_progressive_ass_slices(
+    wrapped_text: &str,
+    steps: &[RevealStep],
+    ev_start_ms: u64,
+    ev_end_ms: u64,
+) -> Vec<(u64, u64, String)> {
+    let end_ms = ev_end_ms.max(ev_start_ms + 100);
+    let word_ends = word_end_offsets(wrapped_text);
+    let total_words = word_ends.len();
+    if steps.len() < 2 || total_words <= 1 {
+        return vec![(ev_start_ms, end_ms, wrapped_text.replace('\n', "\\N"))];
+    }
+
+    // Map reveal steps to monotonic visible word counts and coalesce identical counts
+    let mut mapped: Vec<(u64, usize)> = Vec::new();
+    let last_idx = steps.len() - 1;
+    for (i, st) in steps.iter().enumerate() {
+        let t = st.start_ms.clamp(ev_start_ms, end_ms.saturating_sub(20));
+        let vis = if i == last_idx {
+            total_words
+        } else {
+            ((total_words as f32 * st.progress).ceil() as usize).clamp(1, total_words)
+        };
+        if let Some(last) = mapped.last_mut() {
+            if vis <= last.1 {
+                continue;
+            }
+            if t <= last.0 + 15 {
+                last.1 = vis;
+                continue;
+            }
+        }
+        mapped.push((t, vis));
+    }
+    if mapped.is_empty() {
+        return vec![(ev_start_ms, end_ms, wrapped_text.replace('\n', "\\N"))];
+    }
+    mapped[0].0 = ev_start_ms;
+    if let Some(last) = mapped.last_mut() {
+        last.1 = total_words;
+    }
+
+    let mut slices = Vec::with_capacity(mapped.len());
+    for i in 0..mapped.len() {
+        let (s_start, vis_words) = mapped[i];
+        let s_end = if i + 1 < mapped.len() {
+            mapped[i + 1].0.max(s_start + 20)
+        } else {
+            end_ms.max(s_start + 20)
+        };
+        let text = if vis_words >= total_words {
+            wrapped_text.replace('\n', "\\N")
+        } else {
+            let cut = word_ends[vis_words - 1];
+            let visible = wrapped_text[..cut].replace('\n', "\\N");
+            let hidden = wrapped_text[cut..].replace('\n', "\\N");
+            format!("{}{{\\alpha&HFF&\\3a&HFF&\\4a&HFF&}}{}", visible, hidden)
+        };
+        slices.push((s_start, s_end, text));
+    }
+    slices
+}
+
+fn ass_bbox_iou(a: [u32; 4], b: [u32; 4]) -> f32 {
+    let ix0 = a[0].max(b[0]);
+    let iy0 = a[1].max(b[1]);
+    let ix1 = a[2].min(b[2]);
+    let iy1 = a[3].min(b[3]);
+    let inter = ix1.saturating_sub(ix0) as f32 * iy1.saturating_sub(iy0) as f32;
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let aa = a[2].saturating_sub(a[0]) as f32 * a[3].saturating_sub(a[1]) as f32;
+    let ab = b[2].saturating_sub(b[0]) as f32 * b[3].saturating_sub(b[1]) as f32;
+    inter / (aa + ab - inter).max(1.0)
+}
 
 /// Format milliseconds into ASS timestamp `H:MM:SS.cc` (centiseconds).
 pub fn format_ass_time(ms: u64) -> String {
@@ -211,6 +342,8 @@ pub fn generate_ass_script(
     let bold_flag = if style.bold { -1 } else { 0 };
     let italic_flag = if style.italic { -1 } else { 0 };
     let global_backdrop = style.ass_fx.vector_backdrop || clean_method == CleanMethod::AssBackdrop;
+    let ass_fs_mult = crate::renderer::libass_font_scale_factor(&style.font_family);
+    let style_ass_fs = (style.font_size * ass_fs_mult).clamp(18.0, 360.0);
 
     let mut out = String::with_capacity(4096);
     out.push_str("[Script Info]\n");
@@ -228,7 +361,7 @@ pub fn generate_ass_script(
     out.push_str(&format!(
         "Style: Default,{},{:.1},{},{},{},{},{},{},0,0,100,100,{:.2},0,1,{:.2},{:.2},{},{},{},{},1\n",
         style.font_family.replace(',', " "),
-        style.font_size,
+        style_ass_fs,
         style.primary_color.to_ass_color(),
         style.primary_color.to_ass_color(),
         style.outline_color.to_ass_color(),
@@ -262,20 +395,61 @@ pub fn generate_ass_script(
     let scale_x = out_w as f32 / src_w.max(1) as f32;
     let scale_y = out_h as f32 / src_h.max(1) as f32;
 
-    for ev in events.iter().filter(|e| e.enabled) {
+    // Prevent same-slot consecutive subtitles from double-stacking during cut transitions
+    let mut active_events: Vec<&SubtitleEvent> = events.iter().filter(|e| e.enabled).collect();
+    active_events.sort_by_key(|e| e.start_ms);
+    let mut clamped_ends: Vec<u64> = active_events
+        .iter()
+        .map(|e| e.end_ms.max(e.start_ms + 100))
+        .collect();
+    for i in 0..active_events.len() {
+        let a = active_events[i];
+        for j in (i + 1)..active_events.len() {
+            let b = active_events[j];
+            if b.start_ms >= clamped_ends[i] {
+                break;
+            }
+            if b.start_ms <= a.start_ms {
+                continue;
+            }
+            let same_slot = match (a.bbox_px, b.bbox_px) {
+                (Some(ba), Some(bb)) => ass_bbox_iou(ba, bb) >= 0.30,
+                _ => !a.block_label.is_empty() && a.block_label == b.block_label,
+            };
+            if same_slot && clamped_ends[i] > b.start_ms {
+                clamped_ends[i] = b.start_ms.max(a.start_ms + 60);
+                break;
+            }
+        }
+    }
+
+    for (ev_idx, ev) in active_events.iter().enumerate() {
         let raw_display = ev.display_text().trim();
         if raw_display.is_empty() {
             continue;
         }
+        let ev_end_ms = clamped_ends[ev_idx];
         let mapped_box = ev
             .bbox_px
             .map(|b| map_bbox_to_output(b, src_w, src_h, out_w, out_h, reframe));
 
         let eff_fs = style.effective_font_size(ev, out_w, out_h);
+        let ass_ev_fs = (eff_fs * ass_fs_mult).clamp(18.0, 360.0);
         // Under ShortFormMobile, let PT-BR breathe up to mobile safe width (~82%) before shrinking
-        // or cramping into 3 narrow lines; under FaithfulMirror, stay closer to original bbox width.
+        // or cramping into 3 narrow lines; on landscape clips, allow wider original tweet/card boxes.
         let wrap_target_w = match style.editorial_profile {
-            EditorialProfile::ShortFormMobile => (out_w as f32 * 0.82).min(safe_w).max(180.0),
+            EditorialProfile::ShortFormMobile => {
+                let base_w = (out_w as f32 * 0.82).min(safe_w).max(180.0);
+                if !is_portrait {
+                    if let Some((x0, _, x1, _)) = mapped_box {
+                        (x1 - x0).max(base_w).min(safe_w).max(180.0)
+                    } else {
+                        base_w
+                    }
+                } else {
+                    base_w
+                }
+            }
             EditorialProfile::ClassicCinema => safe_w,
             EditorialProfile::FaithfulMirror => {
                 if let Some((x0, _, x1, _)) = mapped_box {
@@ -287,29 +461,19 @@ pub fn generate_ass_script(
         };
         let wrapped = wrap_text_balanced(raw_display, wrap_target_w, eff_fs);
         let start = format_ass_time(ev.start_ms);
-        let end = format_ass_time(ev.end_ms.max(ev.start_ms + 100));
-        let escaped_text = wrapped.replace('\n', "\\N");
+        let end = format_ass_time(ev_end_ms);
 
-        let mut tags = String::new();
-        if (eff_fs - style.font_size).abs() >= 1.0 {
-            tags.push_str(&format!("\\fs{:.1}", eff_fs));
+        let mut base_tags = String::new();
+        if (eff_fs - style.font_size).abs() >= 0.5 {
+            base_tags.push_str(&format!("\\fs{:.1}", ass_ev_fs));
         }
         if style.match_original_typography && style.editorial_profile != EditorialProfile::ClassicCinema {
             if let Some(fg) = ev.fg_color {
-                tags.push_str(&format!("\\1c{}", fg.to_ass_bgr()));
+                base_tags.push_str(&format!("\\1c{}", fg.to_ass_bgr()));
             }
             if ev.bold_original == Some(true) && !style.bold {
-                tags.push_str("\\b1");
+                base_tags.push_str("\\b1");
             }
-        }
-        if style.ass_fx.fade_in_ms > 0 || style.ass_fx.fade_out_ms > 0 {
-            tags.push_str(&format!(
-                "\\fad({},{})",
-                style.ass_fx.fade_in_ms, style.ass_fx.fade_out_ms
-            ));
-        }
-        if style.ass_fx.subtle_pop {
-            tags.push_str("\\fscx94\\fscy94\\t(0,110,\\fscx100\\fscy100)");
         }
 
         // Compute target center (cx, cy) including per-block manual offset & vertical safe-zone clamp
@@ -418,7 +582,7 @@ pub fn generate_ass_script(
             } else {
                 (5u8, cx)
             };
-            tags.push_str(&format!("\\an{}\\pos({:.1},{:.1})", an_code, px_pos, cy));
+            base_tags.push_str(&format!("\\an{}\\pos({:.1},{:.1})", an_code, px_pos, cy));
         } else {
             let band_base = if style.editorial_profile == EditorialProfile::ClassicCinema {
                 2
@@ -427,7 +591,7 @@ pub fn generate_ass_script(
             };
             let target_an = eff_align.ass_numpad_for_band(band_base);
             if target_an != default_style_an {
-                tags.push_str(&format!("\\an{}", target_an));
+                base_tags.push_str(&format!("\\an{}", target_an));
             }
             if off_x.abs() > 0.5 || off_y.abs() > 0.5 {
                 let cy = match band_base {
@@ -440,7 +604,7 @@ pub fn generate_ass_script(
                     TextAlign::Right => (out_w as f32) - style.margin_h as f32,
                     TextAlign::Center | TextAlign::Justify => out_w as f32 * 0.5,
                 };
-                tags.push_str(&format!(
+                base_tags.push_str(&format!(
                     "\\an{}\\pos({:.1},{:.1})",
                     target_an,
                     base_x + off_x,
@@ -450,21 +614,46 @@ pub fn generate_ass_script(
         }
 
         if !style.ass_fx.global_raw_tags.trim().is_empty() {
-            tags.push_str(style.ass_fx.global_raw_tags.trim());
+            base_tags.push_str(style.ass_fx.global_raw_tags.trim());
         }
         if !ev.ass_override.trim().is_empty() {
-            tags.push_str(ev.ass_override.trim());
+            base_tags.push_str(ev.ass_override.trim());
         }
 
-        let prefix = if tags.is_empty() {
-            String::new()
+        let slices = if ev.reveal_steps.len() >= 2 {
+            build_progressive_ass_slices(&wrapped, &ev.reveal_steps, ev.start_ms, ev_end_ms)
         } else {
-            format!("{{{}}}", tags)
+            vec![(ev.start_ms, ev_end_ms, wrapped.replace('\n', "\\N"))]
         };
-        out.push_str(&format!(
-            "Dialogue: 1,{},{},Default,,0,0,0,,{}{}\n",
-            start, end, prefix, escaped_text
-        ));
+
+        let slice_count = slices.len();
+        for (si, (s_start, s_end, s_text)) in slices.into_iter().enumerate() {
+            let mut tags = base_tags.clone();
+            let fad_in = if si == 0 { style.ass_fx.fade_in_ms } else { 0 };
+            let fad_out = if si + 1 == slice_count {
+                style.ass_fx.fade_out_ms
+            } else {
+                0
+            };
+            if fad_in > 0 || fad_out > 0 {
+                tags.push_str(&format!("\\fad({},{})", fad_in, fad_out));
+            }
+            if si == 0 && style.ass_fx.subtle_pop {
+                tags.push_str("\\fscx94\\fscy94\\t(0,110,\\fscx100\\fscy100)");
+            }
+            let prefix = if tags.is_empty() {
+                String::new()
+            } else {
+                format!("{{{}}}", tags)
+            };
+            out.push_str(&format!(
+                "Dialogue: 1,{},{},Default,,0,0,0,,{}{}\n",
+                format_ass_time(s_start),
+                format_ass_time(s_end),
+                prefix,
+                s_text
+            ));
+        }
     }
 
     out
@@ -521,6 +710,7 @@ mod tests {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         }];
         let ass = generate_ass_script(
             &events,
@@ -573,6 +763,7 @@ mod tests {
                 motion_jitter_px: 0.0,
                 pixel_instability: 0.0,
                 filter_reason: None,
+                reveal_steps: Vec::new(),
             },
             SubtitleEvent {
                 id: 2,
@@ -598,6 +789,7 @@ mod tests {
                 motion_jitter_px: 0.0,
                 pixel_instability: 0.0,
                 filter_reason: None,
+                reveal_steps: Vec::new(),
             },
         ];
         let ass = generate_ass_script(
@@ -667,6 +859,7 @@ mod tests {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         };
         let eff = style.effective_font_size(&tiny_ev, 480, 854);
         assert!(eff >= 27.0, "Mobile readability floor expected >= 27px, got {}", eff);
@@ -709,6 +902,7 @@ mod tests {
             motion_jitter_px: 0.0,
             pixel_instability: 0.0,
             filter_reason: None,
+            reveal_steps: Vec::new(),
         };
         style.text_align = TextAlign::Center;
         let ass = generate_ass_script(
@@ -726,5 +920,57 @@ mod tests {
         assert!(ass.contains("\\an4\\pos(60.0,"), "Expected left anchor \\an4 in ASS: {}", ass);
         assert!(ass.contains("\\an5\\pos(240.0,"), "Expected center anchor \\an5 in ASS: {}", ass);
         assert!(ass.contains("\\an6\\pos(420.0,"), "Expected right anchor \\an6 in ASS: {}", ass);
+    }
+
+    #[test]
+    fn test_progressive_reveal_ass_slices_use_alpha_hidden_tail() {
+        let style = StyleConfig::default();
+        let ev = SubtitleEvent {
+            id: 1,
+            start_ms: 1667,
+            end_ms: 15000,
+            raw_text: "I just learned that 1 horse has about 15 horsepower".into(),
+            translated_text: "Acabei de descobrir que 1 cavalo tem cerca de 15 cavalos".into(),
+            confidence: 0.97,
+            bbox_px: Some([90, 528, 1816, 868]),
+            line_bboxes_px: vec![[90, 528, 1752, 604], [98, 667, 1816, 733]],
+            estimated_font_px: Some(90.0),
+            fg_color: Some(crate::model::RgbaColor::new(225, 225, 225, 255)),
+            bold_original: Some(true),
+            has_box_bg: false,
+            box_bg_color: None,
+            block_label: "Centro".into(),
+            enabled: true,
+            font_scale: 1.0,
+            offset_x_px: 0,
+            offset_y_px: 0,
+            text_align: Some(TextAlign::Left),
+            ass_override: String::new(),
+            motion_jitter_px: 0.5,
+            pixel_instability: 0.0,
+            filter_reason: None,
+            reveal_steps: vec![
+                RevealStep { start_ms: 1667, progress: 0.15, bbox_px: Some([90, 528, 300, 604]) },
+                RevealStep { start_ms: 4133, progress: 0.50, bbox_px: Some([90, 528, 900, 604]) },
+                RevealStep { start_ms: 8233, progress: 1.0, bbox_px: Some([90, 528, 1816, 733]) },
+            ],
+        };
+        let ass = generate_ass_script(
+            &[ev],
+            1920,
+            1080,
+            &style,
+            &ReframeConfig::default(),
+            CleanMethod::MiganTight,
+        );
+        // Must emit hidden-tail alpha tags on early slices and full text on final slice
+        assert!(ass.contains("{\\alpha&HFF&\\3a&HFF&\\4a&HFF&}"), "Missing hidden-tail alpha tag:\n{}", ass);
+        let dialogue_lines: Vec<&str> = ass.lines().filter(|l| l.starts_with("Dialogue: 1,")).collect();
+        assert_eq!(dialogue_lines.len(), 3, "Expected 3 progressive dialogue slices, got:\n{}", ass);
+        // Middle slice must have NO \fad(...) so words don't blink between steps
+        assert!(!dialogue_lines[1].contains("\\fad("), "Middle slice should not fade: {}", dialogue_lines[1]);
+        // First slice only fades in, last slice only fades out
+        assert!(dialogue_lines[0].contains("\\fad(90,0)"), "First slice should only fade in: {}", dialogue_lines[0]);
+        assert!(dialogue_lines[2].contains("\\fad(0,80)"), "Last slice should only fade out: {}", dialogue_lines[2]);
     }
 }

@@ -275,6 +275,18 @@ pub fn render_scene_detect(app: &StudioApp, cx: &mut Context<StudioApp>) -> impl
                                                             region_tag,
                                                             format_ui_time(ev.start_ms)
                                                         ))
+                                                        .when(ev.reveal_steps.len() >= 2, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py(px(1.0))
+                                                                    .rounded_sm()
+                                                                    .bg(rgb(ACCENT_SOFT))
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(rgb(ACCENT))
+                                                                    .child("Progressivo"),
+                                                            )
+                                                        })
                                                         .when(!enabled, |d| {
                                                             d.when_some(
                                                                 ev.filter_reason.clone(),

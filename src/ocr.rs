@@ -1,7 +1,7 @@
 use crate::llm::{download_file_streaming, DownloadProgress};
 use crate::model::{
-    onnx_models_dir, runtime_dir, OcrScriptPack, RgbaColor, RoiBox, RoiKind, SubtitleEvent,
-    VideoInfo,
+    onnx_models_dir, runtime_dir, OcrScriptPack, RevealStep, RgbaColor, RoiBox, RoiKind,
+    SubtitleEvent, TextAlign, VideoInfo,
 };
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
@@ -305,7 +305,15 @@ pub fn run_video_ocr(
 
     let w = info.width.max(16);
     let h = info.height.max(16);
-    let eff_fps = sample_fps.clamp(0.5, 6.0);
+    // Adaptive sampling for short/rapid-caption clips (CapCut/Reels/Shorts) when default <= 2.1 fps
+    let eff_fps = if sample_fps <= 2.1 && info.duration_sec <= 20.0 {
+        4.0
+    } else if sample_fps <= 2.1 && info.duration_sec <= 45.0 {
+        3.0
+    } else {
+        sample_fps
+    }
+    .clamp(0.5, 6.0);
     let est_frames = ((info.duration_sec.max(1.0) * eff_fps as f64).ceil() as usize).max(1);
     let frame_bytes = (w as usize) * (h as usize) * 3;
 
@@ -369,7 +377,7 @@ pub fn run_video_ocr(
         }
         frame_idx += 1;
         if let Some(ref mut cb) = on_progress {
-            let frac = (0.10 + 0.85 * (frame_idx as f32 / est_frames as f32)).min(0.95);
+            let frac = (0.10 + 0.76 * (frame_idx as f32 / est_frames as f32)).min(0.86);
             cb(frac, &format!("OCR analisando quadro {}/~{}...", frame_idx, est_frames));
         }
     }
@@ -380,7 +388,21 @@ pub fn run_video_ocr(
     drop(rec_session);
 
     let step_ms = (1000.0 / eff_fps as f64).round() as u64;
-    let events = consolidate_ocr_timeline(&timeline_samples, step_ms, h);
+    let mut events = consolidate_ocr_timeline(&timeline_samples, step_ms, h);
+
+    // Pass 1.5: Native-FPS frame-exact boundary & incremental reveal snapping
+    if !events.is_empty() && info.fps >= 5.0 && info.duration_sec <= 600.0 {
+        if let Some(ref mut cb) = on_progress {
+            cb(0.88, "Refinando bordas frame-a-frame...");
+        }
+        let _ = refine_event_boundaries_frame_exact(
+            video_path,
+            info,
+            step_ms,
+            &mut events,
+            cancelled.as_deref(),
+        );
+    }
 
     if let Some(ref mut cb) = on_progress {
         cb(1.0, &format!("OCR concluído: {} legendas detectadas.", events.len()));
@@ -427,7 +449,7 @@ fn detect_and_recognize_frame(
     let outputs = det_session.run(ort::inputs![tensor])?;
     let (_shape, prob_data) = outputs[0].try_extract_tensor::<f32>()?;
 
-    let min_box_w = ((orig_w as f32) * 0.08).max(34.0) as u32;
+    let min_box_w = ((orig_h as f32) * 0.010).max(8.0) as u32;
     let min_box_h = ((orig_h as f32) * 0.013).max(11.0) as u32;
     let raw_boxes = extract_dbnet_boxes(prob_data, rw as usize, rh as usize, orig_w, orig_h);
     let filtered_boxes: Vec<[u32; 4]> = raw_boxes
@@ -629,6 +651,65 @@ fn recognize_crop(
     Ok((text, avg_conf))
 }
 
+/// Merge horizontally adjacent detections sitting on the same baseline (e.g. narrow leading `"I"`
+/// separated from `"just learned..."` by DBNet).
+fn merge_same_line_detections(dets: &[FrameOcrDetection]) -> Vec<FrameOcrDetection> {
+    if dets.len() <= 1 {
+        return dets.to_vec();
+    }
+    let mut sorted = dets.to_vec();
+    sorted.sort_by_key(|d| (d.bbox[1], d.bbox[0]));
+
+    let mut lines: Vec<FrameOcrDetection> = Vec::with_capacity(sorted.len());
+    for det in sorted {
+        let mut merged = false;
+        let det_h = det.bbox[3].saturating_sub(det.bbox[1]).max(6) as f32;
+        for existing in &mut lines {
+            let ex_h = existing.bbox[3].saturating_sub(existing.bbox[1]).max(6) as f32;
+            let height_ratio = ex_h.max(det_h) / ex_h.min(det_h).max(1.0);
+            if height_ratio > 1.45 {
+                continue;
+            }
+            let inter_y0 = existing.bbox[1].max(det.bbox[1]);
+            let inter_y1 = existing.bbox[3].min(det.bbox[3]);
+            let v_overlap = inter_y1.saturating_sub(inter_y0) as f32;
+            if v_overlap < ex_h.min(det_h) * 0.50 {
+                continue;
+            }
+            let avg_h = (ex_h + det_h) * 0.5;
+            let (left, right) = if existing.bbox[0] <= det.bbox[0] {
+                (existing.bbox, det.bbox)
+            } else {
+                (det.bbox, existing.bbox)
+            };
+            let h_gap = right[0].saturating_sub(left[2]) as f32;
+            if h_gap <= avg_h * 1.45 {
+                let w_ex = existing.text.chars().count().max(1) as f32;
+                let w_det = det.text.chars().count().max(1) as f32;
+                existing.confidence =
+                    (existing.confidence * w_ex + det.confidence * w_det) / (w_ex + w_det);
+                if existing.bbox[0] <= det.bbox[0] {
+                    existing.text = format!("{} {}", existing.text.trim(), det.text.trim());
+                } else {
+                    existing.text = format!("{} {}", det.text.trim(), existing.text.trim());
+                }
+                existing.bbox = [
+                    existing.bbox[0].min(det.bbox[0]),
+                    existing.bbox[1].min(det.bbox[1]),
+                    existing.bbox[2].max(det.bbox[2]),
+                    existing.bbox[3].max(det.bbox[3]),
+                ];
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            lines.push(det);
+        }
+    }
+    lines
+}
+
 /// Cluster individual OCR line detections on a single frame into spatially independent text blocks
 /// (e.g., separating a centered meme/title box from spoken subtitles at the bottom).
 fn cluster_frame_detections(dets: &[FrameOcrDetection], img: &RgbImage) -> Vec<FrameTextBlock> {
@@ -638,8 +719,8 @@ fn cluster_frame_detections(dets: &[FrameOcrDetection], img: &RgbImage) -> Vec<F
     let w = img.width().max(1);
     let h = img.height().max(1);
 
-    // Sort top-to-bottom, left-to-right
-    let mut sorted = dets.to_vec();
+    // Pre-merge horizontally adjacent word boxes on the same baseline
+    let mut sorted = merge_same_line_detections(dets);
     sorted.sort_by_key(|d| (d.bbox[1], d.bbox[0]));
 
     let mut groups: Vec<Vec<FrameOcrDetection>> = Vec::new();
@@ -677,9 +758,9 @@ fn cluster_frame_detections(dets: &[FrameOcrDetection], img: &RgbImage) -> Vec<F
                 .collect();
             heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let median_h = heights[heights.len() / 2];
-            // Calibrated 1:1 for `libass`: ASS `Fontsize` is full EM box (~1.18x DBNet line box)
-            // so visible glyph cap height matches the original video text!
-            let estimated_font_px = (median_h * 1.18).clamp(20.0, 96.0);
+            // Calibrated in visual EM pixels (`cap_height ≈ 0.714 * EM`); `ass.rs` multiplies by
+            // `libass_font_scale_factor` so both fast preview and `libass` match original cap height 1:1.
+            let estimated_font_px = (median_h * 1.32).clamp(18.0, 240.0);
 
             let (has_box_bg, box_bg_color) = detect_backdrop_box(img, union_bbox);
             let fg_color = sample_text_fg_color(img, &line_bboxes, union_bbox);
@@ -776,10 +857,10 @@ fn belongs_to_same_block(grp: &[FrameOcrDetection], cand: &FrameOcrDetection, im
         } else {
             0.0
         };
-        if v_gap > avg_h * 0.90 {
+        if v_gap > avg_h * 1.45 {
             continue;
         }
-        // Horizontal overlap or close center alignment
+        // Horizontal overlap, left-edge alignment, or close center alignment
         let inter_x0 = existing.bbox[0].max(cand.bbox[0]);
         let inter_x1 = existing.bbox[2].min(cand.bbox[2]);
         let overlap_w = inter_x1.saturating_sub(inter_x0) as f32;
@@ -787,10 +868,16 @@ fn belongs_to_same_block(grp: &[FrameOcrDetection], cand: &FrameOcrDetection, im
         let overlap_ratio = overlap_w / ex_w.min(cand_w);
         let ex_cx = (existing.bbox[0] + existing.bbox[2]) as f32 * 0.5;
         let center_close = (ex_cx - cand_cx).abs() <= img_w as f32 * 0.22;
+        let left_aligned = (existing.bbox[0] as f32 - cand.bbox[0] as f32).abs() <= avg_h * 0.85;
 
-        // Font height should be reasonably similar within the same paragraph block
+        // Font height should be reasonably similar within the same paragraph block.
+        // Generous line-spacing (0.90..1.45x height, e.g. tweets/docs) requires tighter height match.
         let height_ratio = ex_h.max(cand_h) / ex_h.min(cand_h).max(1.0);
-        if (overlap_ratio >= 0.20 || center_close) && height_ratio <= 1.65 {
+        if v_gap <= avg_h * 0.90 {
+            if (overlap_ratio >= 0.20 || center_close || left_aligned) && height_ratio <= 1.65 {
+                return true;
+            }
+        } else if (left_aligned || center_close || overlap_ratio >= 0.25) && height_ratio <= 1.30 {
             return true;
         }
     }
@@ -970,6 +1057,134 @@ fn digits_signature(s: &str) -> String {
     out
 }
 
+fn normalize_for_prefix(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Compute fuzzy similarity of `shorter` against the best matching prefix of `longer`
+/// (tolerating 1-2 OCR typos such as `"Tearned"` vs `"learned"` or missing leading `"I"`).
+fn prefix_similarity(shorter: &str, longer: &str) -> f32 {
+    let sa: Vec<char> = shorter.chars().collect();
+    let sb: Vec<char> = longer.chars().collect();
+    if sa.is_empty() || sb.is_empty() {
+        return 0.0;
+    }
+    let slen = sa.len();
+    let lo = ((slen as f32 * 0.85).floor() as usize).max(1).min(sb.len());
+    let hi = ((slen as f32 * 1.15).ceil() as usize).min(sb.len());
+    let mut best = 0.0_f32;
+    // Also check offset +2 in `longer` in case a short leading word like `"I "` was missing in `shorter`
+    for start in [0usize, 1, 2] {
+        if start >= sb.len() {
+            break;
+        }
+        let rem = sb.len() - start;
+        let hi_c = hi.min(rem);
+        let lo_c = lo.min(hi_c);
+        for plen in lo_c..=hi_c {
+            let sub: String = sb[start..start + plen].iter().collect();
+            let sim = normalized_similarity(shorter, &sub);
+            if sim > best {
+                best = sim;
+            }
+        }
+    }
+    best
+}
+
+/// Returns `true` when `longer` is a genuine cumulative/typewriter extension of `shorter`
+/// (e.g. `"I just learned"` -> `"I just learned that 1 horse"`), while strictly rejecting
+/// in-place substitutions like `"19 year olds in 2005"` -> `"19 year olds in 2015"`.
+fn is_cumulative_extension(shorter: &str, longer: &str) -> bool {
+    let sn = normalize_for_prefix(shorter);
+    let ln = normalize_for_prefix(longer);
+    let slen = sn.chars().count();
+    let llen = ln.chars().count();
+    if slen < 2 || llen < slen + 2 {
+        return false;
+    }
+    let sd = digits_signature(shorter);
+    let ld = digits_signature(longer);
+    if !ld.starts_with(&sd) {
+        return false;
+    }
+    if prefix_similarity(&sn, &ln) >= 0.76 {
+        return true;
+    }
+    // Also handle when `shorter` captured a 1-char leading word (e.g. `"I just"`) that OCR
+    // dropped on later wider crops (`"just learned that..."`)
+    if let Some((first_w, rest)) = sn.split_once(' ') {
+        if first_w.chars().count() == 1 && rest.chars().count() >= 3 {
+            return prefix_similarity(rest, &ln) >= 0.85;
+        }
+    }
+    false
+}
+
+/// Compute anchor-aware frame-to-frame bbox displacement (min across top-left, top-right,
+/// top-center, and center) so growing left-aligned/centered text stays near 0 px jitter
+/// while moving physical scene props still report full motion jitter.
+fn anchor_step_jitter(prev: [u32; 4], curr: [u32; 4]) -> f32 {
+    let p_tl = (prev[0] as f32, prev[1] as f32);
+    let c_tl = (curr[0] as f32, curr[1] as f32);
+    let p_tr = (prev[2] as f32, prev[1] as f32);
+    let c_tr = (curr[2] as f32, curr[1] as f32);
+    let p_cx = (prev[0] + prev[2]) as f32 * 0.5;
+    let c_cx = (curr[0] + curr[2]) as f32 * 0.5;
+    let p_cy = (prev[1] + prev[3]) as f32 * 0.5;
+    let c_cy = (curr[1] + curr[3]) as f32 * 0.5;
+
+    let d_tl = (c_tl.0 - p_tl.0).hypot(c_tl.1 - p_tl.1);
+    let d_tr = (c_tr.0 - p_tr.0).hypot(c_tr.1 - p_tr.1);
+    let d_tc = (c_cx - p_cx).hypot(c_tl.1 - p_tl.1);
+    let d_ctr = (c_cx - p_cx).hypot(c_cy - p_cy);
+    d_tl.min(d_tr).min(d_tc).min(d_ctr)
+}
+
+fn detect_left_align(line_bboxes: &[[u32; 4]]) -> Option<TextAlign> {
+    if line_bboxes.len() < 2 {
+        return None;
+    }
+    let mut heights: Vec<f32> = line_bboxes
+        .iter()
+        .map(|b| b[3].saturating_sub(b[1]).max(6) as f32)
+        .collect();
+    heights.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_h = heights[heights.len() / 2];
+
+    let min_x0 = line_bboxes.iter().map(|b| b[0]).min().unwrap_or(0);
+    let max_x0 = line_bboxes.iter().map(|b| b[0]).max().unwrap_or(0);
+    let min_w = line_bboxes
+        .iter()
+        .map(|b| b[2].saturating_sub(b[0]).max(1))
+        .min()
+        .unwrap_or(1) as f32;
+    let max_w = line_bboxes
+        .iter()
+        .map(|b| b[2].saturating_sub(b[0]).max(1))
+        .max()
+        .unwrap_or(1) as f32;
+
+    if (max_x0 - min_x0) as f32 <= med_h * 0.50 && max_w / min_w >= 1.30 {
+        Some(TextAlign::Left)
+    } else {
+        None
+    }
+}
+
 /// Consolidate multi-block frame detections into parallel time-bounded `SubtitleEvent`s.
 fn consolidate_ocr_timeline(
     samples: &[(u64, Vec<FrameTextBlock>)],
@@ -990,10 +1205,12 @@ fn consolidate_ocr_timeline(
         has_box_bg: bool,
         box_bg_color: Option<RgbaColor>,
         block_label: String,
-        prev_center: (f32, f32),
+        prev_bbox: [u32; 4],
         jitter_sum: f32,
         jitter_samples: usize,
         mad_samples: Vec<f32>,
+        /// `(start_ms, char_count, bbox_px)` snapshots recorded during incremental growth
+        reveal_raw: Vec<(u64, usize, [u32; 4])>,
     }
 
     let mut finished: Vec<ActiveTrack> = Vec::new();
@@ -1004,32 +1221,51 @@ fn consolidate_ocr_timeline(
         let mut matched_track = vec![false; active.len()];
 
         for blk in blocks {
-            // Find best matching active track by spatial proximity + text similarity
+            // Find best matching active track by spatial proximity + text similarity OR cumulative extension
             let blk_cy = (blk.bbox[1] + blk.bbox[3]) as f32 * 0.5;
             let blk_digits = digits_signature(&blk.text);
             let mut best_ti: Option<usize> = None;
             let mut best_score = 0.0_f32;
+            let mut best_is_growth = false;
 
             for (ti, tr) in active.iter().enumerate() {
                 if matched_track[ti] || ts_ms.saturating_sub(tr.last_ms) > step_ms * 2 + 250 {
                     continue;
                 }
-                // Never merge blocks whose numbers/years changed (e.g. "2005" vs "2015" vs "2025")
-                if digits_signature(&tr.text) != blk_digits {
-                    continue;
-                }
                 let tr_cy = (tr.bbox[1] + tr.bbox[3]) as f32 * 0.5;
                 let iou = bbox_iou(tr.bbox, blk.bbox);
                 let close_y = (tr_cy - blk_cy).abs() < fh * 0.10;
-                if iou < 0.22 && !close_y {
-                    continue;
+                let same_top = (tr.bbox[1] as f32 - blk.bbox[1] as f32).abs()
+                    <= tr.estimated_font_px.max(24.0) * 0.65;
+                let same_left = (tr.bbox[0] as f32 - blk.bbox[0] as f32).abs()
+                    <= tr.estimated_font_px.max(24.0) * 1.1;
+                let height_ratio = tr.estimated_font_px.max(blk.estimated_font_px)
+                    / tr.estimated_font_px.min(blk.estimated_font_px).max(1.0);
+
+                // Path A: standard steady-text match (digits must match exactly)
+                if digits_signature(&tr.text) == blk_digits && (iou >= 0.22 || close_y) {
+                    let sim = normalized_similarity(&tr.text, &blk.text);
+                    if sim >= 0.70 {
+                        let score = sim + iou * 0.5;
+                        if score > best_score {
+                            best_score = score;
+                            best_ti = Some(ti);
+                            best_is_growth = false;
+                        }
+                        continue;
+                    }
                 }
-                let sim = normalized_similarity(&tr.text, &blk.text);
-                if sim >= 0.70 {
-                    let score = sim + iou * 0.5;
+
+                // Path B: cumulative/incremental typewriter growth at the same anchor
+                if (same_top && (same_left || iou >= 0.15 || close_y))
+                    && height_ratio <= 1.35
+                    && is_cumulative_extension(&tr.text, &blk.text)
+                {
+                    let score = 0.95 + iou * 0.4;
                     if score > best_score {
                         best_score = score;
                         best_ti = Some(ti);
+                        best_is_growth = true;
                     }
                 }
             }
@@ -1039,22 +1275,48 @@ fn consolidate_ocr_timeline(
                 let tr = &mut active[ti];
                 tr.last_ms = *ts_ms;
                 tr.hit_count += 1;
-                let cx = (blk.bbox[0] + blk.bbox[2]) as f32 * 0.5;
-                let cy = (blk.bbox[1] + blk.bbox[3]) as f32 * 0.5;
-                tr.jitter_sum += (cx - tr.prev_center.0).hypot(cy - tr.prev_center.1);
+                tr.jitter_sum += anchor_step_jitter(tr.prev_bbox, blk.bbox);
                 tr.jitter_samples += 1;
-                tr.prev_center = (cx, cy);
-                if tr.hit_count >= 2 {
-                    if let Some(mad) = blk.frame_pixel_mad {
-                        tr.mad_samples.push(mad);
+                tr.prev_bbox = blk.bbox;
+                if best_is_growth {
+                    let mut next_text = blk.text.clone();
+                    if let Some((first_w, rest)) = tr.text.trim().split_once(' ') {
+                        if first_w.chars().count() == 1
+                            && rest.len() >= 3
+                            && next_text
+                                .to_ascii_lowercase()
+                                .starts_with(&rest.to_ascii_lowercase())
+                        {
+                            next_text = format!("{} {}", first_w, next_text);
+                        }
                     }
-                }
-                if blk.confidence > tr.best_conf {
-                    tr.best_conf = blk.confidence;
-                    tr.text = blk.text.clone();
-                    tr.line_bboxes = blk.line_bboxes.clone();
+                    tr.text = next_text;
+                    tr.best_conf = tr.best_conf.max(blk.confidence);
+                    let mut next_lines = blk.line_bboxes.clone();
+                    if let (Some(l0), Some(old_l0)) = (next_lines.first_mut(), tr.line_bboxes.first()) {
+                        l0[0] = l0[0].min(old_l0[0]);
+                    }
+                    tr.line_bboxes = next_lines;
                     if blk.fg_color.is_some() {
                         tr.fg_color = blk.fg_color;
+                    }
+                    tr.reveal_raw
+                        .push((*ts_ms, blk.text.chars().count().max(1), blk.bbox));
+                } else {
+                    if tr.hit_count >= 2 {
+                        if let Some(mad) = blk.frame_pixel_mad {
+                            tr.mad_samples.push(mad);
+                        }
+                    }
+                    let blk_len = blk.text.chars().count();
+                    let tr_len = tr.text.chars().count();
+                    if blk.confidence > tr.best_conf || (blk_len > tr_len + 2 && blk.confidence + 0.06 >= tr.best_conf) {
+                        tr.best_conf = blk.confidence;
+                        tr.text = blk.text.clone();
+                        tr.line_bboxes = blk.line_bboxes.clone();
+                        if blk.fg_color.is_some() {
+                            tr.fg_color = blk.fg_color;
+                        }
                     }
                 }
                 tr.bbox = [
@@ -1084,13 +1346,11 @@ fn consolidate_ocr_timeline(
                     has_box_bg: blk.has_box_bg,
                     box_bg_color: blk.box_bg_color,
                     block_label: blk.block_label.clone(),
-                    prev_center: (
-                        (blk.bbox[0] + blk.bbox[2]) as f32 * 0.5,
-                        (blk.bbox[1] + blk.bbox[3]) as f32 * 0.5,
-                    ),
+                    prev_bbox: blk.bbox,
                     jitter_sum: 0.0,
                     jitter_samples: 0,
                     mad_samples: Vec::new(),
+                    reveal_raw: vec![(*ts_ms, blk.text.chars().count().max(1), blk.bbox)],
                 });
                 matched_track.push(true);
             }
@@ -1111,6 +1371,112 @@ fn consolidate_ocr_timeline(
     }
 
     finished.extend(active);
+
+    // Post-consolidation pass: merge split incremental chains or sub-line fragments into their full block
+    finished.sort_by_key(|t| (t.start_ms, t.bbox[1]));
+    let mut merged_any = true;
+    while merged_any {
+        merged_any = false;
+        'outer: for i in 0..finished.len() {
+            for j in (i + 1)..finished.len() {
+                let (a, b) = (&finished[i], &finished[j]);
+                if b.start_ms > a.last_ms + step_ms * 2 + 600 {
+                    continue;
+                }
+                let height_ratio = a.estimated_font_px.max(b.estimated_font_px)
+                    / a.estimated_font_px.min(b.estimated_font_px).max(1.0);
+                if height_ratio > 1.35 {
+                    continue;
+                }
+                let same_top = (a.bbox[1] as f32 - b.bbox[1] as f32).abs()
+                    <= a.estimated_font_px.max(24.0) * 0.70;
+                let same_left = (a.bbox[0] as f32 - b.bbox[0] as f32).abs()
+                    <= a.estimated_font_px.max(24.0) * 1.25;
+                let iou = bbox_iou(a.bbox, b.bbox);
+
+                // Case 1: `b` is a cumulative prefix extension of `a`
+                let prefix_merge = (same_top && (same_left || iou >= 0.12))
+                    && is_cumulative_extension(&a.text, &b.text);
+
+                // Case 2: `a` is an earlier single-line fragment contained inside `b`'s multi-line block
+                let a_contained_in_b = !prefix_merge
+                    && b.line_bboxes.len() >= 2
+                    && a.bbox[1] + 12 >= b.bbox[1]
+                    && a.bbox[3] <= b.bbox[3] + 12
+                    && (same_left || iou >= 0.15)
+                    && {
+                        let an = normalize_for_prefix(&a.text);
+                        let bn = normalize_for_prefix(&b.text);
+                        an.chars().count() >= 4
+                            && bn.chars().count() > an.chars().count() + 4
+                            && (bn.contains(&an) || prefix_similarity(&an, &bn) >= 0.80)
+                    };
+
+                // Case 3: `b` is a later single-line fragment contained inside `a`'s multi-line block
+                let b_contained_in_a = !prefix_merge
+                    && !a_contained_in_b
+                    && a.line_bboxes.len() >= 2
+                    && b.bbox[1] + 12 >= a.bbox[1]
+                    && b.bbox[3] <= a.bbox[3] + 12
+                    && (same_left || iou >= 0.15)
+                    && {
+                        let an = normalize_for_prefix(&a.text);
+                        let bn = normalize_for_prefix(&b.text);
+                        bn.chars().count() >= 4
+                            && an.chars().count() > bn.chars().count() + 4
+                            && (an.contains(&bn) || prefix_similarity(&bn, &an) >= 0.80)
+                    };
+
+                if prefix_merge || a_contained_in_b {
+                    let removed = finished.remove(i);
+                    let target = &mut finished[j - 1];
+                    // If `removed` captured a leading 1-char word (e.g. `"I just"`) that `target`
+                    // dropped on wider crops (`"just learned..."`), restore that leading word!
+                    if let Some((first_w, rest)) = removed.text.trim().split_once(' ') {
+                        if first_w.chars().count() == 1
+                            && rest.len() >= 3
+                            && target.text.to_ascii_lowercase().starts_with(&rest.to_ascii_lowercase())
+                        {
+                            target.text = format!("{} {}", first_w, target.text);
+                        }
+                    }
+                    target.start_ms = target.start_ms.min(removed.start_ms);
+                    target.last_ms = target.last_ms.max(removed.last_ms);
+                    target.hit_count += removed.hit_count;
+                    target.bbox = [
+                        target.bbox[0].min(removed.bbox[0]),
+                        target.bbox[1].min(removed.bbox[1]),
+                        target.bbox[2].max(removed.bbox[2]),
+                        target.bbox[3].max(removed.bbox[3]),
+                    ];
+                    if let Some(l0) = target.line_bboxes.first_mut() {
+                        l0[0] = l0[0].min(removed.bbox[0]);
+                    }
+                    target.reveal_raw.extend(removed.reveal_raw);
+                    target.reveal_raw.sort_by_key(|r| r.0);
+                    merged_any = true;
+                    break 'outer;
+                } else if b_contained_in_a {
+                    let removed = finished.remove(j);
+                    let target = &mut finished[i];
+                    target.start_ms = target.start_ms.min(removed.start_ms);
+                    target.last_ms = target.last_ms.max(removed.last_ms);
+                    target.hit_count += removed.hit_count;
+                    target.bbox = [
+                        target.bbox[0].min(removed.bbox[0]),
+                        target.bbox[1].min(removed.bbox[1]),
+                        target.bbox[2].max(removed.bbox[2]),
+                        target.bbox[3].max(removed.bbox[3]),
+                    ];
+                    target.reveal_raw.extend(removed.reveal_raw);
+                    target.reveal_raw.sort_by_key(|r| r.0);
+                    merged_any = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
     // Filter 1-frame micro-flicker noise (e.g. clothing patches/stickers like "Cay", "EYEOET")
     finished.retain(|t| {
         let trimmed = t.text.trim();
@@ -1132,6 +1498,40 @@ fn consolidate_ocr_timeline(
                     .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 c.mad_samples[c.mad_samples.len() / 4]
             };
+            let final_chars = c.text.chars().count().max(1) as f32;
+            let reveal_steps: Vec<RevealStep> = if c.reveal_raw.len() >= 2 {
+                c.reveal_raw.sort_by_key(|r| r.0);
+                let mut steps: Vec<RevealStep> = Vec::new();
+                for (ts, chars, bx) in &c.reveal_raw {
+                    let prog = (*chars as f32 / final_chars).clamp(0.03, 1.0);
+                    if let Some(last) = steps.last_mut() {
+                        if *ts <= last.start_ms + 30 {
+                            last.progress = last.progress.max(prog);
+                            last.bbox_px = Some(*bx);
+                            continue;
+                        }
+                        if prog <= last.progress + 0.01 {
+                            continue;
+                        }
+                    }
+                    steps.push(RevealStep {
+                        start_ms: *ts,
+                        progress: prog,
+                        bbox_px: Some(*bx),
+                    });
+                }
+                if steps.len() >= 2 {
+                    if let Some(last) = steps.last_mut() {
+                        last.progress = 1.0;
+                    }
+                    steps
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let auto_align = detect_left_align(&c.line_bboxes);
             SubtitleEvent {
                 id: i + 1,
                 start_ms: c.start_ms,
@@ -1151,7 +1551,7 @@ fn consolidate_ocr_timeline(
                 font_scale: 1.0,
                 offset_x_px: 0,
                 offset_y_px: 0,
-                text_align: None,
+                text_align: auto_align,
                 ass_override: String::new(),
                 motion_jitter_px: if c.jitter_samples > 0 {
                     c.jitter_sum / c.jitter_samples as f32
@@ -1160,9 +1560,527 @@ fn consolidate_ocr_timeline(
                 },
                 pixel_instability,
                 filter_reason: None,
+                reveal_steps,
             }
         })
         .collect()
+}
+
+/// Returns `true` when two bounding boxes occupy the same horizontal caption band
+/// (vertical overlap >= 45% of the shorter box and non-zero horizontal overlap).
+fn same_vertical_band(a: [u32; 4], b: [u32; 4]) -> bool {
+    let v_overlap = a[3].min(b[3]).saturating_sub(a[1].max(b[1])) as f32;
+    let min_h = a[3]
+        .saturating_sub(a[1])
+        .min(b[3].saturating_sub(b[1]))
+        .max(1) as f32;
+    let h_overlap = a[2].min(b[2]).saturating_sub(a[0].max(b[0]));
+    v_overlap >= min_h * 0.45 && h_overlap > 0
+}
+
+/// Pass 1.5: Ultra-fast native-FPS pixel-scan boundary & incremental reveal refinement.
+/// Snaps coarse OCR timestamps down to the exact video frame where text appears/disappears
+/// and detects exact word-spawn frames for incremental/typewriter text blocks, while strictly
+/// clamping against neighboring same-band captions so rapid CapCut/Reels cuts never bleed.
+fn refine_event_boundaries_frame_exact(
+    video_path: &Path,
+    info: &VideoInfo,
+    step_ms: u64,
+    events: &mut [SubtitleEvent],
+    cancelled: Option<&AtomicBool>,
+) -> Result<()> {
+    let fps = info.fps.clamp(5.0, 120.0);
+    let frame_ms = (1000.0 / fps).round().max(8.0) as u64;
+    let src_w = info.width.max(16);
+    let src_h = info.height.max(16);
+
+    // Downscale to <= 960px long side for blazingly fast decoding while preserving crisp letter edges
+    let max_side = src_w.max(src_h) as f32;
+    let scale = if max_side > 960.0 { 960.0 / max_side } else { 1.0 };
+    let sw = (((src_w as f32 * scale).round() as u32).max(16) / 2) * 2;
+    let sh = (((src_h as f32 * scale).round() as u32).max(16) / 2) * 2;
+    let sx = sw as f32 / src_w as f32;
+    let sy = sh as f32 / src_h as f32;
+
+    // Precompute neighbor same-band clamps BEFORE scanning so BOTH normal & incremental events
+    // never bleed into adjacent captions sitting on the exact same vertical band!
+    let orig_bounds: Vec<(u64, u64, Option<[u32; 4]>, String, bool)> = events
+        .iter()
+        .map(|e| {
+            (
+                e.start_ms,
+                e.end_ms,
+                e.bbox_px,
+                e.block_label.clone(),
+                is_watermark_or_handle(&e.raw_text),
+            )
+        })
+        .collect();
+
+    struct EventScanSpec {
+        ev_idx: usize,
+        is_incremental: bool,
+        min_start_clamp: u64,
+        max_end_clamp: u64,
+        win_start: u64,
+        win_end: u64,
+        boxes: Vec<[u32; 4]>,
+        fg: RgbaColor,
+        samples: Vec<(u64, u32, Option<[u32; 4]>)>,
+    }
+
+    let mut specs: Vec<EventScanSpec> = Vec::new();
+    for (idx, ev) in events.iter().enumerate() {
+        let raw_boxes: Vec<[u32; 4]> = if !ev.line_bboxes_px.is_empty() {
+            ev.line_bboxes_px.clone()
+        } else if let Some(b) = ev.bbox_px {
+            vec![b]
+        } else {
+            continue;
+        };
+
+        let mut min_start_clamp = 0u64;
+        let mut max_end_clamp = u64::MAX;
+        for (oi, (os, oe, ob, ol, is_wm)) in orig_bounds.iter().enumerate() {
+            if oi == idx || *is_wm {
+                continue;
+            }
+            let same_band = match (ev.bbox_px, *ob) {
+                (Some(a), Some(b)) => same_vertical_band(a, b),
+                _ => !ev.block_label.is_empty() && ev.block_label == *ol,
+            };
+            if !same_band {
+                continue;
+            }
+            if *os < ev.start_ms {
+                // Previous same-band caption: cannot scan earlier than its last confirmed OCR frame
+                let prev_last = oe.saturating_sub(step_ms);
+                min_start_clamp = min_start_clamp.max(prev_last.min(ev.start_ms));
+            }
+            if *os > ev.start_ms {
+                max_end_clamp = max_end_clamp.min(*os);
+            }
+        }
+
+        let is_inc = !ev.reveal_steps.is_empty();
+        // Extra left margin on line 0 of incremental events catches narrow leading `"I"` dropped by OCR
+        let boxes: Vec<[u32; 4]> = raw_boxes
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| {
+                let extra_left = if is_inc && bi == 0 { 28u32 } else { 4u32 };
+                let x0 = ((b[0].saturating_sub(extra_left) as f32 * sx).floor() as u32).min(sw - 1);
+                let y0 = ((b[1].saturating_sub(6) as f32 * sy).floor() as u32).min(sh - 1);
+                let x1 = (((b[2] + 6) as f32 * sx).ceil() as u32).min(sw);
+                let y1 = (((b[3] + 8) as f32 * sy).ceil() as u32).min(sh);
+                [x0, y0, x1.max(x0 + 2).min(sw), y1.max(y0 + 2).min(sh)]
+            })
+            .collect();
+        let lookback = if is_inc && min_start_clamp == 0 {
+            step_ms + 1400
+        } else {
+            step_ms + 250
+        };
+        let win_start = if ev.start_ms <= step_ms && min_start_clamp == 0 {
+            0
+        } else {
+            ev.start_ms.saturating_sub(lookback).max(min_start_clamp)
+        };
+        let win_end = (ev.end_ms + step_ms + 250).min(max_end_clamp.saturating_add(frame_ms * 2));
+        specs.push(EventScanSpec {
+            ev_idx: idx,
+            is_incremental: is_inc,
+            min_start_clamp,
+            max_end_clamp,
+            win_start,
+            win_end,
+            boxes,
+            fg: ev.fg_color.unwrap_or(RgbaColor::new(240, 240, 240, 255)),
+            samples: Vec::new(),
+        });
+    }
+    if specs.is_empty() {
+        return Ok(());
+    }
+
+    let mut child = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(video_path)
+        .args([
+            "-vf",
+            &format!("fps={:.6},scale={}:{}", fps, sw, sh),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Falha ao iniciar decodificador ffmpeg para refinamento frame-exact")?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("stdout ffmpeg indisponível"))?;
+    let frame_bytes = (sw as usize) * (sh as usize) * 3;
+    let mut buf = vec![0u8; frame_bytes];
+    let mut frame_idx = 0usize;
+
+    loop {
+        if cancelled
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(());
+        }
+        if stdout.read_exact(&mut buf).is_err() {
+            break;
+        }
+        let ts_ms = ((frame_idx as f64 / fps) * 1000.0).round() as u64;
+        for sp in &mut specs {
+            if ts_ms >= sp.win_start && ts_ms <= sp.win_end {
+                let (score, active_box) =
+                    measure_event_fg_presence(&buf, sw, sh, &sp.boxes, sp.fg);
+                sp.samples.push((ts_ms, score, active_box));
+            }
+        }
+        frame_idx += 1;
+    }
+    let _ = child.wait();
+
+    for sp in specs {
+        if sp.samples.len() < 3 {
+            continue;
+        }
+        let ev = &mut events[sp.ev_idx];
+
+        if sp.is_incremental {
+            // Restrict incremental scan strictly inside `[start_floor .. end_ceil]`
+            // If a previous same-band caption exists, start after the minimum-score valley between them!
+            let start_floor = if sp.min_start_clamp > 0 {
+                let valley = sp
+                    .samples
+                    .iter()
+                    .filter(|(t, _, _)| *t >= sp.min_start_clamp && *t <= ev.start_ms)
+                    .min_by_key(|(_, s, _)| *s)
+                    .map(|(t, _, _)| *t);
+                valley.unwrap_or(sp.min_start_clamp)
+            } else {
+                sp.min_start_clamp
+            };
+
+            let end_ceil = if sp.max_end_clamp < u64::MAX {
+                let tail_start = ev.end_ms.saturating_sub(step_ms);
+                let valley = sp
+                    .samples
+                    .iter()
+                    .filter(|(t, _, _)| *t >= tail_start && *t <= sp.max_end_clamp)
+                    .min_by_key(|(_, s, _)| *s)
+                    .map(|(t, _, _)| *t);
+                valley.unwrap_or(sp.max_end_clamp).min(sp.max_end_clamp)
+            } else {
+                u64::MAX
+            };
+
+            let clamped_samples: Vec<(u64, u32, Option<[u32; 4]>)> = sp
+                .samples
+                .iter()
+                .copied()
+                .filter(|(t, _, _)| *t >= start_floor && *t <= end_ceil)
+                .collect();
+            if clamped_samples.len() < 3 {
+                continue;
+            }
+
+            let pre_scores: Vec<u32> = clamped_samples
+                .iter()
+                .filter(|(t, _, _)| *t < ev.start_ms.saturating_sub(150))
+                .map(|(_, s, _)| *s)
+                .collect();
+            let baseline = if pre_scores.is_empty() {
+                clamped_samples.first().map(|(_, s, _)| *s).unwrap_or(0).min(20)
+            } else {
+                let mut ps = pre_scores;
+                ps.sort_unstable();
+                ps[ps.len() / 10]
+            };
+            let mut tail_scores: Vec<u32> = clamped_samples
+                .iter()
+                .filter(|(t, _, _)| {
+                    *t >= ev.end_ms.saturating_sub(step_ms * 2) && *t <= end_ceil
+                })
+                .map(|(_, s, _)| *s)
+                .collect();
+            if tail_scores.is_empty() {
+                tail_scores = clamped_samples.iter().map(|(_, s, _)| *s).collect();
+            }
+            tail_scores.sort_unstable();
+            let final_score = tail_scores[(tail_scores.len() * 85) / 100];
+            if final_score <= baseline + 30 {
+                continue;
+            }
+            let span = (final_score - baseline) as f32;
+            let first_thresh = baseline + ((span * 0.006).max(8.0) as u32);
+            let jump_thresh = ((span * 0.006).max(8.0)) as u32;
+
+            let mut new_steps: Vec<RevealStep> = Vec::new();
+            let mut plateau = baseline;
+            let n = clamped_samples.len();
+            for i in 0..n {
+                let (ts, score, abox) = clamped_samples[i];
+                let need = if new_steps.is_empty() {
+                    first_thresh
+                } else {
+                    plateau.saturating_add(jump_thresh)
+                };
+                if score >= need {
+                    let confirmed =
+                        i + 1 >= n || clamped_samples[i + 1].1 >= need.saturating_sub(4);
+                    if !confirmed {
+                        continue;
+                    }
+                    let src_box = abox.map(|b| {
+                        [
+                            ((b[0] as f32 / sx).floor() as u32).min(src_w.saturating_sub(1)),
+                            ((b[1] as f32 / sy).floor() as u32).min(src_h.saturating_sub(1)),
+                            ((b[2] as f32 / sx).ceil() as u32).min(src_w),
+                            ((b[3] as f32 / sy).ceil() as u32).min(src_h),
+                        ]
+                    });
+                    let prog = ((score.saturating_sub(baseline)) as f32 / span).clamp(0.02, 1.0);
+                    if let Some(last) = new_steps.last_mut() {
+                        if ts <= last.start_ms + 90 {
+                            last.progress = last.progress.max(prog);
+                            if let Some(sb) = src_box {
+                                last.bbox_px = Some(match last.bbox_px {
+                                    Some(pb) => [
+                                        pb[0].min(sb[0]),
+                                        pb[1].min(sb[1]),
+                                        pb[2].max(sb[2]),
+                                        pb[3].max(sb[3]),
+                                    ],
+                                    None => sb,
+                                });
+                            }
+                            plateau = plateau.max(score);
+                            continue;
+                        }
+                    }
+                    new_steps.push(RevealStep {
+                        start_ms: ts,
+                        progress: prog,
+                        bbox_px: src_box,
+                    });
+                    plateau = score;
+                }
+            }
+
+            if new_steps.len() >= 2 {
+                if let Some(last) = new_steps.last_mut() {
+                    last.progress = 1.0;
+                }
+                ev.start_ms = new_steps[0].start_ms.max(start_floor);
+                if let Some(first_b) = new_steps[0].bbox_px {
+                    if let Some(ref mut eb) = ev.bbox_px {
+                        eb[0] = eb[0].min(first_b[0]);
+                    }
+                    if let Some(l0) = ev.line_bboxes_px.first_mut() {
+                        l0[0] = l0[0].min(first_b[0]);
+                    }
+                }
+                let end_thresh = baseline + ((span * 0.16).max(8.0) as u32);
+                if let Some((last_ts, _, _)) =
+                    clamped_samples.iter().rev().find(|(_, s, _)| *s >= end_thresh)
+                {
+                    let snapped_end = (*last_ts + frame_ms).min(end_ceil);
+                    ev.end_ms = snapped_end.max(ev.start_ms + 120);
+                }
+                ev.reveal_steps = new_steps;
+            }
+        } else {
+            // Normal non-incremental event: snap start_ms and end_ms to exact presence frames
+            let mut interior: Vec<u32> = sp
+                .samples
+                .iter()
+                .filter(|(t, _, _)| {
+                    *t >= ev.start_ms && *t <= ev.end_ms.saturating_sub(step_ms / 2)
+                })
+                .map(|(_, s, _)| *s)
+                .collect();
+            if interior.is_empty() {
+                interior = sp
+                    .samples
+                    .iter()
+                    .filter(|(t, _, _)| *t >= ev.start_ms && *t <= ev.end_ms)
+                    .map(|(_, s, _)| *s)
+                    .collect();
+            }
+            if interior.is_empty() {
+                continue;
+            }
+            interior.sort_unstable();
+            let ref_score = interior[(interior.len() * 75) / 100];
+            if ref_score < 12 {
+                continue;
+            }
+            let thresh = (ref_score as f32 * 0.18).max(8.0) as u32;
+
+            // Walk backward from confirmed start, stopping at first drop < thresh or valley/clamp
+            if let Some(anchor_i) = sp.samples.iter().position(|(t, _, _)| *t >= ev.start_ms) {
+                let mut first_i = anchor_i;
+                let mut min_seen = sp.samples[anchor_i].1;
+                for i in (0..=anchor_i).rev() {
+                    if sp.samples[i].0 < sp.min_start_clamp {
+                        break;
+                    }
+                    let s = sp.samples[i].1;
+                    if s >= thresh {
+                        // Stop if we crossed a sharp fade valley (< 45% ref) into an earlier caption
+                        if min_seen < (ref_score * 45) / 100 && s > min_seen + (ref_score / 4) {
+                            break;
+                        }
+                        min_seen = min_seen.min(s);
+                        first_i = i;
+                    } else {
+                        break;
+                    }
+                }
+                ev.start_ms = sp.samples[first_i].0;
+            }
+
+            // Walk forward from confirmed last OCR frame, stopping at first drop < thresh or valley/clamp
+            let confirm_tail = ev.end_ms.saturating_sub(step_ms);
+            if let Some(anchor_i) = sp.samples.iter().rposition(|(t, _, _)| *t <= confirm_tail) {
+                let mut last_i = anchor_i;
+                let mut min_seen = sp.samples[anchor_i].1;
+                for i in anchor_i..sp.samples.len() {
+                    if sp.samples[i].0 >= sp.max_end_clamp {
+                        break;
+                    }
+                    let s = sp.samples[i].1;
+                    if s >= thresh {
+                        if min_seen < (ref_score * 45) / 100 && s > min_seen + (ref_score / 4) {
+                            break;
+                        }
+                        min_seen = min_seen.min(s);
+                        last_i = i;
+                    } else {
+                        break;
+                    }
+                }
+                let snapped_end = (sp.samples[last_i].0 + frame_ms).min(sp.max_end_clamp);
+                ev.end_ms = snapped_end.max(ev.start_ms + 120);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Count high-contrast foreground text stroke pixels inside `boxes` on a scaled RGB24 frame,
+/// returning `(pixel_count, tight_active_bbox)`.
+fn measure_event_fg_presence(
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+    boxes: &[[u32; 4]],
+    fg: RgbaColor,
+) -> (u32, Option<[u32; 4]>) {
+    let mut count = 0u32;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    for &[x0, y0, x1, y1] in boxes {
+        // Estimate outer top/bottom border color & luma to catch fade-in/fade-out strokes down to ~15% opacity
+        let mut bg_r_sum = 0.0_f32;
+        let mut bg_g_sum = 0.0_f32;
+        let mut bg_b_sum = 0.0_f32;
+        let mut bg_cnt = 0u32;
+        let hy0 = y0.saturating_sub(3);
+        let hy1 = (y1 + 3).min(h - 1);
+        for x in (x0..x1.min(w)).step_by(4) {
+            for y in [hy0, hy1] {
+                let idx = ((y * w + x) * 3) as usize;
+                bg_r_sum += rgb[idx] as f32;
+                bg_g_sum += rgb[idx + 1] as f32;
+                bg_b_sum += rgb[idx + 2] as f32;
+                bg_cnt += 1;
+            }
+        }
+        let (bg_r, bg_g, bg_b) = if bg_cnt > 0 {
+            let n = bg_cnt as f32;
+            (bg_r_sum / n, bg_g_sum / n, bg_b_sum / n)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        let bg_luma = 0.299 * bg_r + 0.587 * bg_g + 0.114 * bg_b;
+        let fg_luma = 0.299 * fg.r as f32 + 0.587 * fg.g as f32 + 0.114 * fg.b as f32;
+        let high_bg_contrast = (fg_luma - bg_luma).abs() >= 60.0;
+        let vr = fg.r as f32 - bg_r;
+        let vg = fg.g as f32 - bg_g;
+        let vb = fg.b as f32 - bg_b;
+        let v_len_sq = (vr * vr + vg * vg + vb * vb).max(1.0);
+
+        for y in y0.max(1)..y1.min(h) {
+            for x in x0.max(1)..x1.min(w) {
+                let idx = ((y * w + x) * 3) as usize;
+                let pr = rgb[idx] as f32;
+                let pg = rgb[idx + 1] as f32;
+                let pb = rgb[idx + 2] as f32;
+
+                let is_stroke = if high_bg_contrast {
+                    // Project `(p - bg)` onto `(fg - bg)` so semi-transparent fade-in/out strokes
+                    // along the bg->fg color segment are detected down to ~15% opacity!
+                    let proj_t = ((pr - bg_r) * vr + (pg - bg_g) * vg + (pb - bg_b) * vb) / v_len_sq;
+                    if (0.15..=1.25).contains(&proj_t) {
+                        let er = pr - (bg_r + proj_t * vr);
+                        let eg = pg - (bg_g + proj_t * vg);
+                        let eb = pb - (bg_b + proj_t * vb);
+                        (er * er + eg * eg + eb * eb) <= 58.0 * 58.0
+                    } else {
+                        false
+                    }
+                } else {
+                    let dr = pr as i32 - fg.r as i32;
+                    let dg = pg as i32 - fg.g as i32;
+                    let db = pb as i32 - fg.b as i32;
+                    if dr * dr + dg * dg + db * db > 78 * 78 {
+                        false
+                    } else {
+                        let luma = 0.299 * pr + 0.587 * pg + 0.114 * pb;
+                        let li = ((y * w + (x - 1)) * 3) as usize;
+                        let ui = (((y - 1) * w + x) * 3) as usize;
+                        let ll = 0.299 * rgb[li] as f32
+                            + 0.587 * rgb[li + 1] as f32
+                            + 0.114 * rgb[li + 2] as f32;
+                        let ul = 0.299 * rgb[ui] as f32
+                            + 0.587 * rgb[ui + 1] as f32
+                            + 0.114 * rgb[ui + 2] as f32;
+                        (luma - ll).abs().max((luma - ul).abs()) >= 20.0
+                    }
+                };
+                if is_stroke {
+                    count += 1;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x + 1);
+                    max_y = max_y.max(y + 1);
+                }
+            }
+        }
+    }
+
+    if count > 0 && max_x > min_x && max_y > min_y {
+        (count, Some([min_x, min_y, max_x, max_y]))
+    } else {
+        (0, None)
+    }
 }
 
 fn is_watermark_or_handle(text: &str) -> bool {
@@ -1248,10 +2166,7 @@ fn is_in_repeating_caption_family(
     video_h: u32,
 ) -> bool {
     let a = &snap[idx];
-    if a.pixel_instability >= 14.0
-        || is_watermark_or_handle(&a.raw_text)
-        || a.block_label.is_empty()
-    {
+    if is_watermark_or_handle(&a.raw_text) || a.block_label.is_empty() {
         return false;
     }
     let Some(ba) = a.bbox_px else {
@@ -1262,6 +2177,7 @@ fn is_in_repeating_caption_family(
     let a_caps = is_all_caps_phrase(&a.raw_text);
     let a_digits = digits_signature(&a.raw_text);
 
+    let mut same_band_siblings = 0usize;
     for (j, b) in snap.iter().enumerate() {
         if j == idx || b.block_label != a.block_label {
             continue;
@@ -1274,19 +2190,20 @@ fn is_in_repeating_caption_family(
         if is_all_caps_phrase(&b.raw_text) != a_caps {
             continue;
         }
-        // Same typography scale (±25%)
+        // Same typography scale (±30%)
         if let (Some(fa), Some(fb)) = (a.estimated_font_px, b.estimated_font_px) {
-            if fa.max(fb) / fa.min(fb).max(1.0) > 1.25 {
+            if fa.max(fb) / fa.min(fb).max(1.0) > 1.30 {
                 continue;
             }
         }
-        // Same spatial pixel anchor
+        // Same spatial pixel anchor or vertical caption band
         let Some(bb) = b.bbox_px else {
             continue;
         };
         let b_cx = (bb[0] + bb[2]) as f32 * 0.5;
         let b_cy = (bb[1] + bb[3]) as f32 * 0.5;
         let same_anchor = bbox_iou(ba, bb) >= 0.30
+            || same_vertical_band(ba, bb)
             || ((a_cy - b_cy).abs() <= video_h as f32 * 0.05
                 && (a_cx - b_cx).abs() <= video_w as f32 * 0.12);
         if !same_anchor {
@@ -1296,7 +2213,10 @@ fn is_in_repeating_caption_family(
         let text_updated = digits_signature(&b.raw_text) != a_digits
             || normalized_similarity(&a.raw_text, &b.raw_text) < 0.85;
         if text_updated {
-            return true;
+            same_band_siblings += 1;
+            if a.pixel_instability < 14.0 || same_band_siblings >= 2 {
+                return true;
+            }
         }
     }
     false
@@ -1361,6 +2281,9 @@ pub fn apply_physical_pre_arbitration(
         })
         .collect();
     let total_events = events.len();
+    let min_start_all = events.iter().map(|e| e.start_ms).min().unwrap_or(0);
+    let max_end_all = events.iter().map(|e| e.end_ms).max().unwrap_or(1);
+    let total_span = max_end_all.saturating_sub(min_start_all).max(1);
     let mut filter_suspect_ids: Vec<usize> = Vec::new();
     let mut glued_text_ids: Vec<usize> = Vec::new();
 
@@ -1381,11 +2304,65 @@ pub fn apply_physical_pre_arbitration(
             ev.enabled = false;
             ev.filter_reason = Some("Auto: Marca d'água / UI".into());
             is_filter_suspect = true;
+        } else if ev.raw_text.split_whitespace().count() <= 3
+            && ev.raw_text.chars().count() <= 24
+            && ev.bbox_px.map(|eb| {
+                snapshot.iter().any(|other| {
+                    other.id != ev.id
+                        && is_watermark_or_handle(&other.raw_text)
+                        && ev.start_ms < other.end_ms
+                        && other.start_ms < ev.end_ms
+                        && other.bbox_px.map(|ob| {
+                            let handle_h = ob[3].saturating_sub(ob[1]).max(16) as f32;
+                            let left_close = (eb[0] as f32 - ob[0] as f32).abs() <= 80.0;
+                            let directly_above = eb[3] <= ob[1] + 16
+                                && ob[1].saturating_sub(eb[3]) as f32 <= handle_h * 2.2;
+                            left_close && directly_above
+                        }).unwrap_or(false)
+                })
+            }).unwrap_or(false)
+        {
+            // Social-post author display name sitting directly above a `@handle` (e.g. Tweet header)
+            ev.enabled = false;
+            ev.filter_reason = Some("Auto: Autor / Perfil UI".into());
+            is_filter_suspect = true;
+        } else if !ev.has_box_bg
+            && ev.raw_text.split_whitespace().count() == 1
+            && ev.raw_text.trim().chars().count() >= 5
+            && ev.end_ms.saturating_sub(ev.start_ms) as f64 >= total_span as f64 * 0.65
+            && median_font
+                .zip(ev.estimated_font_px)
+                .map(|(med, f)| f < med * 0.62)
+                .unwrap_or(false)
+            && ev.bbox_px
+                .map(|eb| {
+                    snapshot
+                        .iter()
+                        .filter(|other| {
+                            other.id != ev.id
+                                && other
+                                    .bbox_px
+                                    .map(|ob| !same_vertical_band(eb, ob))
+                                    .unwrap_or(false)
+                        })
+                        .count()
+                        >= 3
+                })
+                .unwrap_or(false)
+        {
+            // Persistent tiny-font single-token channel watermark (e.g. `@NEUROGLOBE` misread as `GNEUROGLOBE`)
+            ev.enabled = false;
+            ev.filter_reason = Some("Auto: Marca d'água / UI".into());
+            is_filter_suspect = true;
         } else if ev.motion_jitter_px > jitter_thresh && !ev.has_box_bg {
             ev.enabled = false;
             ev.filter_reason = Some("Auto: Texto em movimento".into());
             is_filter_suspect = true;
-        } else if ev.pixel_instability >= 24.0 && ev.motion_jitter_px >= 3.0 && !ev.has_box_bg {
+        } else if ev.pixel_instability >= 24.0
+            && ev.motion_jitter_px >= 3.0
+            && !ev.has_box_bg
+            && ev.reveal_steps.len() < 2
+        {
             ev.enabled = false;
             ev.filter_reason = Some("Auto: Estampa / texto na cena".into());
             is_filter_suspect = true;
@@ -1599,6 +2576,7 @@ mod tests {
                 motion_jitter_px: jitter,
                 pixel_instability: 0.0,
                 filter_reason: None,
+                reveal_steps: Vec::new(),
             }
         };
 
@@ -1673,5 +2651,119 @@ mod tests {
             "Shifted shirt print should produce high letter MAD, got MAD={}",
             mad_shirt
         );
+    }
+
+    #[test]
+    fn test_same_line_short_word_merge() {
+        let dets = vec![
+            FrameOcrDetection {
+                bbox: [90, 536, 112, 604],
+                text: "I".into(),
+                confidence: 0.92,
+            },
+            FrameOcrDetection {
+                bbox: [130, 536, 848, 604],
+                text: "just learned that".into(),
+                confidence: 0.96,
+            },
+        ];
+        let merged = merge_same_line_detections(&dets);
+        assert_eq!(merged.len(), 1, "Expected leading 'I' to merge with same-line text");
+        assert_eq!(merged[0].text, "I just learned that");
+        assert_eq!(merged[0].bbox, [90, 536, 848, 604]);
+    }
+
+    #[test]
+    fn test_incremental_text_chain_merges_and_detects_left_align() {
+        let mk = |text: &str, bbox: [u32; 4], lines: Vec<[u32; 4]>| FrameTextBlock {
+            bbox,
+            line_bboxes: lines,
+            text: text.into(),
+            confidence: 0.95,
+            estimated_font_px: 88.0,
+            fg_color: Some(RgbaColor::new(225, 225, 225, 255)),
+            bold_original: true,
+            has_box_bg: false,
+            box_bg_color: None,
+            block_label: "Centro".into(),
+            frame_pixel_mad: Some(0.5),
+        };
+        let samples = vec![
+            (2500, vec![mk("I just", [90, 534, 308, 604], vec![[90, 534, 308, 604]])]),
+            (3500, vec![mk("I just learned that", [90, 536, 848, 604], vec![[90, 536, 848, 604]])]),
+            (5000, vec![mk("I just learned that 1 horse", [90, 536, 1172, 604], vec![[90, 536, 1172, 604]])]),
+            (
+                8500,
+                vec![mk(
+                    "I just learned that 1 horse has about 15\nhorsepower",
+                    [90, 536, 1752, 735],
+                    vec![[90, 536, 1752, 604], [96, 669, 598, 735]],
+                )],
+            ),
+            (
+                14000,
+                vec![mk(
+                    "I just learned that 1 horse has about 15\nhorsepower and I'm so mad I can't think\nstraight",
+                    [90, 536, 1816, 868],
+                    vec![[90, 536, 1752, 604], [96, 667, 1816, 733], [98, 800, 414, 868]],
+                )],
+            ),
+        ];
+        // Use step_ms=3000 in synthetic test to simulate continuous presence across key snapshots
+        let evs = consolidate_ocr_timeline(&samples, 3000, 1080);
+        assert_eq!(evs.len(), 1, "Incremental typewriter chain must consolidate into 1 event, got: {:?}", evs);
+        assert!(evs[0].raw_text.contains("straight"));
+        assert!(evs[0].reveal_steps.len() >= 3, "Expected reveal_steps, got {:?}", evs[0].reveal_steps);
+        assert!(
+            evs[0].motion_jitter_px < 10.0,
+            "Anchor-aware jitter for left-aligned growing text must be tiny, got {}",
+            evs[0].motion_jitter_px
+        );
+        assert_eq!(evs[0].text_align, Some(TextAlign::Left), "Multi-line left-aligned tweet should auto-detect TextAlign::Left");
+    }
+
+    #[test]
+    fn test_persistent_tiny_watermark_and_same_vertical_band() {
+        assert!(same_vertical_band([214, 292, 862, 346], [311, 292, 636, 350]));
+        assert!(!same_vertical_band([214, 292, 862, 346], [796, 560, 997, 588]));
+
+        let mk_cap = |id: usize, start: u64, end: u64, text: &str, bbox: [u32; 4], font_px: f32| {
+            SubtitleEvent {
+                id,
+                start_ms: start,
+                end_ms: end,
+                raw_text: text.into(),
+                translated_text: String::new(),
+                confidence: 0.98,
+                bbox_px: Some(bbox),
+                line_bboxes_px: vec![bbox],
+                estimated_font_px: Some(font_px),
+                fg_color: None,
+                bold_original: None,
+                has_box_bg: false,
+                box_bg_color: None,
+                block_label: "Topo".into(),
+                enabled: true,
+                font_scale: 1.0,
+                offset_x_px: 0,
+                offset_y_px: 0,
+                text_align: None,
+                ass_override: String::new(),
+                motion_jitter_px: 0.0,
+                pixel_instability: 0.0,
+                filter_reason: None,
+                reveal_steps: Vec::new(),
+            }
+        };
+        let mut evs = vec![
+            mk_cap(1, 0, 1100, "Neuroscience shows", [214, 292, 862, 346], 74.0),
+            mk_cap(2, 1150, 1700, "that when you", [311, 292, 636, 350], 77.0),
+            mk_cap(3, 1000, 5000, "GNEUROGLOBE", [796, 560, 997, 588], 37.0),
+            mk_cap(4, 1750, 2200, "focus on", [401, 290, 584, 344], 71.0),
+            mk_cap(5, 2250, 2750, "the good", [391, 288, 560, 346], 77.0),
+        ];
+        let _ = apply_physical_pre_arbitration(&mut evs, 1080, 1920);
+        assert!(!evs[2].enabled, "Persistent tiny-font watermark GNEUROGLOBE must be auto-disabled");
+        assert!(evs[0].enabled && evs[1].enabled && evs[3].enabled && evs[4].enabled);
     }
 }

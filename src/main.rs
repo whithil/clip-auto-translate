@@ -411,7 +411,7 @@ fn main() -> Result<()> {
         }) => {
             let info = ingest::probe_video(&video)?;
             let mut cb = |p: f32, msg: &str| eprintln!("[{:3.0}%] {}", p * 100.0, msg);
-            let events = ocr::run_video_ocr(
+            let mut events = ocr::run_video_ocr(
                 &video,
                 &info,
                 script.into(),
@@ -420,6 +420,7 @@ fn main() -> Result<()> {
                 Some(&mut cb),
                 None,
             )?;
+            let _ = ocr::apply_physical_pre_arbitration(&mut events, info.width, info.height);
             subtitles::save_ocr_cache_yaml(&out, &info, &events)?;
             eprintln!("Salvo {} eventos em {}", events.len(), out.display());
             Ok(())
@@ -616,7 +617,7 @@ fn main() -> Result<()> {
             let (mut events, clean_vid) = if let Some(ref sub_p) = dl.soft_sub_path {
                 (subtitles::load_subtitle_file(sub_p)?, dl.video_path.clone())
             } else {
-                let evs = ocr::run_video_ocr(
+                let mut evs = ocr::run_video_ocr(
                     &dl.video_path,
                     &info,
                     script.into(),
@@ -625,6 +626,7 @@ fn main() -> Result<()> {
                     Some(&mut cb),
                     None,
                 )?;
+                let _ = ocr::apply_physical_pre_arbitration(&mut evs, info.width, info.height);
                 let c = inpaint::clean_hardsubs(
                     &dl.video_path,
                     &sess.join("clean.mp4"),
