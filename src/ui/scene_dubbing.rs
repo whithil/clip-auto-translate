@@ -34,16 +34,17 @@ pub fn render_scene_dubbing(app: &StudioApp, cx: &mut Context<StudioApp>) -> imp
         .filter(|(_, e)| e.enabled && !e.effective_dub_text().is_empty())
         .collect();
 
+    let has_enabled_events = !enabled_events.is_empty();
+
     div()
         .flex_1()
         .min_h_0()
         .w_full()
         .flex()
         .flex_row()
-        // Left 370px Dubbing Director panel
+        // Left 370px Dubbing Director panel (scrollable body + sticky bottom CTA footer!)
         .child(
             div()
-                .id("s4-dub-left-panel")
                 .flex_shrink_0()
                 .w(px(370.0))
                 .min_w(px(370.0))
@@ -51,11 +52,19 @@ pub fn render_scene_dubbing(app: &StudioApp, cx: &mut Context<StudioApp>) -> imp
                 .bg(rgb(L1_CHROME))
                 .border_r_1()
                 .border_color(rgb(BORDER_DIVIDER))
-                .p_4()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .overflow_y_scroll()
+                .child(
+                    div()
+                        .id("s4-dub-left-panel")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .overflow_y_scroll()
                 // Header
                 .child(
                     div()
@@ -286,26 +295,6 @@ pub fn render_scene_dubbing(app: &StudioApp, cx: &mut Context<StudioApp>) -> imp
                             cx,
                         )),
                 )
-                // Primary CTA
-                .child(cta_progress_button(
-                    "cta-run-dubbing",
-                    if app.job_progress(ActiveJobKind::Dubbing).is_some() {
-                        "Dublando PT-BR"
-                    } else if has_dub {
-                        "Regerar Dublagem PT-BR"
-                    } else {
-                        "Gerar Dublagem PT-BR"
-                    },
-                    app.is_busy() || enabled_events.is_empty(),
-                    app.job_progress(ActiveJobKind::Dubbing),
-                    HelpTopic::DubGenerateCta,
-                    |this, _, _, cx| {
-                        this.commit_edit();
-                        this.start_dubbing();
-                        cx.notify();
-                    },
-                    cx,
-                ))
                 // 3. Per-block emotion chips & editable dub_script
                 .child(section_heading("3. FALAS & EMOÇÕES"))
                 .child(
@@ -438,6 +427,36 @@ pub fn render_scene_dubbing(app: &StudioApp, cx: &mut Context<StudioApp>) -> imp
                                         .into_any_element()
                                 })
                         })),
+                ),
+                )
+                // Sticky bottom footer: primary "Gerar Dublagem PT-BR" CTA always visible without scrolling!
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w_full()
+                        .p_3()
+                        .bg(rgb(L2_DRAWER))
+                        .border_t_1()
+                        .border_color(rgb(BORDER_DIVIDER))
+                        .child(cta_progress_button(
+                            "cta-run-dubbing",
+                            if app.job_progress(ActiveJobKind::Dubbing).is_some() {
+                                "Dublando PT-BR"
+                            } else if has_dub {
+                                "Regerar Dublagem PT-BR"
+                            } else {
+                                "Gerar Dublagem PT-BR"
+                            },
+                            app.is_busy() || !has_enabled_events,
+                            app.job_progress(ActiveJobKind::Dubbing),
+                            HelpTopic::DubGenerateCta,
+                            |this, _, _, cx| {
+                                this.commit_edit();
+                                this.start_dubbing();
+                                cx.notify();
+                            },
+                            cx,
+                        )),
                 ),
         )
         // Center: live video canvas with A/B audio switcher + top-right Skip/Next CTA

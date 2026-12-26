@@ -1,11 +1,11 @@
 use crate::model::{AppScene, RoiBox, RoiKind};
 use crate::subtitles::format_ui_time;
 use crate::ui::help::HelpTopic;
-use crate::ui::state::StudioApp;
+use crate::ui::state::{ActiveJobKind, StudioApp};
 use crate::ui::theme::*;
 use crate::ui::widgets::{
-    danger_button, readonly_badge, secondary_button, segment_item, with_hover_hint,
-    wizard_next_button,
+    danger_button, readonly_badge, secondary_button, secondary_progress_button, segment_item,
+    with_hover_hint, wizard_next_button,
 };
 use crate::video::fit_preview_size;
 use gpui::{
@@ -266,7 +266,31 @@ pub fn render_canvas_stage(
                         })
                         .when(app.current_scene == AppScene::DubbingAi && has_video, |d| {
                             let has_dub = app.dubbed_mix_wav.is_some();
-                            d.child(wizard_next_button(
+                            let has_active_speech = app
+                                .ocr_events
+                                .iter()
+                                .any(|e| e.enabled && !e.effective_dub_text().is_empty());
+                            d.child(secondary_progress_button(
+                                "stage-run-dubbing",
+                                if app.job_progress(ActiveJobKind::Dubbing).is_some() {
+                                    "Dublando PT-BR"
+                                } else if has_dub {
+                                    "Regerar Dublagem"
+                                } else {
+                                    "Gerar Dublagem PT-BR"
+                                },
+                                app.job_progress(ActiveJobKind::Dubbing),
+                                HelpTopic::DubGenerateCta,
+                                move |this, _, _, cx| {
+                                    if !this.is_busy() && has_active_speech {
+                                        this.commit_edit();
+                                        this.start_dubbing();
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            ))
+                            .child(wizard_next_button(
                                 "stage-next-studio",
                                 if app.is_busy() {
                                     app.active_job_short_label()
