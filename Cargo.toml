@@ -1,6 +1,6 @@
 [package]
 name = "clip-auto-translate"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "GPUI desktop studio & headless CLI for localizing web clips into PT-BR with ONNX OCR/VSR, ephemeral Vulkan GGUF translation, and ASS typography"
 license = "MIT"
